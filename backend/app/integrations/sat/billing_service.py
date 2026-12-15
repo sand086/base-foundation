@@ -54,6 +54,7 @@ from app.models.models import (
     SystemConfig,
     SatLocationCode,
     SatProduct,
+    SatServiceType,
     SatRetryQueue,
     ReceivableInvoicePayment,
     ReceivableInvoiceDocumentHistory,
@@ -505,161 +506,6 @@ class BillingService:
             error,
         )
 
-    def _generar_pdf_con_diseno(
-        self,
-        d: dict,
-        uuid,
-        qr_bytes,
-        s_sat,
-        s_emi,
-        c_sat,
-        cadena_original,
-        importe_letra,
-    ):
-        import re
-
-        dir_cliente = d.get("direccion_cliente", "")
-        cp_cliente = d.get("cp_cliente", "")
-
-        if dir_cliente and cp_cliente:
-            tiene_cp_texto = re.search(
-                r"(?i)\b(c\.?\s*p\.?|código\s*postal|codigo\s*postal)\b",
-                str(dir_cliente),
-            )
-            tiene_cp_numero = str(cp_cliente).strip() in str(dir_cliente)
-
-            if not (tiene_cp_texto or tiene_cp_numero):
-                d["direccion_cliente"] = (
-                    f"{str(dir_cliente).rstrip(', ')}, C.P. {cp_cliente}"
-                )
-
-        logo_path = self.templates_dir / "assets" / "logo-black.png"
-        logo_src = (
-            f"data:image/png;base64,{base64.b64encode(open(logo_path, 'rb').read()).decode('utf-8')}"
-            if logo_path.exists()
-            else ""
-        )
-        qr_src = f"data:image/png;base64,{base64.b64encode(qr_bytes).decode('utf-8')}"
-
-        def chunk_b64(text, length=105):
-            if not text:
-                return ""
-            text = str(text).replace(" ", "").replace("\n", "").replace("\r", "")
-            return " ".join([text[i : i + length] for i in range(0, len(text), length)])
-
-        subtotal_str = f"{_clean_float(d.get('subtotal', 0)):,.2f}"
-        iva_str = f"{_clean_float(d.get('iva', 0)):,.2f}"
-        retenciones_str = f"{_clean_float(d.get('retenciones', 0)):,.2f}"
-
-        # 1. FIX DE TOTAL PARA FACTURAS LIBRES
-        total_str = f"{_clean_float(d.get('total', d.get('monto_total', 0))):,.2f}"
-
-        # 👇 REEMPLAZA TODO CONCEPTOS_RENDER POR ESTO 👇
-        conceptos_render = []
-        if (
-            d.get("conceptos")
-            and isinstance(d["conceptos"], list)
-            and len(d["conceptos"]) > 0
-        ):
-            for c in d["conceptos"]:
-                conceptos_render.append(
-                    {
-                        "clave": c.get("claveProdServ", c.get("clave", "84111506")),
-                        "cantidad": str(c.get("cantidad", "1.00")),
-                        "unidad": c.get("claveUnidad", "E48"),
-                        "descripcion": c.get("descripcion", ""),
-                        "detalles_extra": f"Folio: {d.get('folio_interno', d.get('folio', ''))}",
-                        "precio": f"{float(c.get('precioUnitario', c.get('importe', 0))):,.2f}",
-                        "importe": f"{float(c.get('importe', 0)):,.2f}",
-                    }
-                )
-        else:
-            conceptos_render = [
-                {
-                    "clave": d.get("clave_prod_serv", "78101802"),
-                    "cantidad": "1.00",
-                    "unidad": (
-                        "ACT"
-                        if "Pago" in d.get("descripcion_concepto", "")
-                        else "E48 - SRV"
-                    ),
-                    "descripcion": d.get(
-                        "descripcion_concepto_pdf",
-                        d.get("descripcion_concepto", "PAGO"),
-                    ),
-                    "detalles_extra": f"Folio: {d.get('folio', '')}",
-                    "precio": subtotal_str,
-                    "importe": subtotal_str,
-                }
-            ]
-
-        es_pel_pdf = "Sí" if d.get("es_material_peligroso") else "No"
-        info_material_peligroso = f"Material Peligroso: {es_pel_pdf}"
-        if es_pel_pdf == "Sí":
-            info_material_peligroso += f" | Clave ONU: {d.get('cve_material_peligroso', '')} | Embalaje: {d.get('embalaje', '')}"
-
-        # 3. FIX DOMICILIO DESTINO FALLBACK
-        fallback_domicilio = d.get(
-            "domicilio_destino"
-        ) or f"{d.get('municipio_destino', '')}, {d.get('estado_destino', '')}, C.P. {d.get('cp_destino', '')}".strip(
-            ", "
-        )
-
-        raw_fecha = d.get("fecha_sat_con_hora") or d.get("fecha", "")
-        fecha_limpia = raw_fecha.replace("T", " ")
-
-        context = {
-            **d,
-            "subtotal": subtotal_str,
-            "iva": iva_str,
-            "retenciones": retenciones_str,
-            "total": total_str,
-            "peso_bruto": f"{_clean_float(d.get('peso_bruto', 0)):,.2f}",
-            "distancia_total": f"{int(_clean_float(d.get('total_dist_rec', d.get('distancia_total', 0)))):,}",
-            "conceptos": conceptos_render,
-            "rfc_emisor": self.emisor_rfc,
-            "nombre_emisor": self.emisor_nombre,
-            "cp_emisor": self.emisor_cp,
-            "regimen_emisor": self.emisor_regimen,
-            "uuid": uuid,
-            "folio_interno": d.get(
-                "folio_interno", f"{d.get('serie', 'F')}-{d.get('folio', '')}"
-            ),
-            "fecha_emision": fecha_limpia,
-            "logo_src": logo_src,
-            "qr_src": qr_src,
-            "metodo_pago": d.get("metodo_pago", "PPD"),
-            "tipo_comprobante": "I (Ingreso)",
-            "moneda": d.get("moneda", "MXN"),
-            "tc": str(d.get("tc", "1")),
-            "forma_pago": d.get("forma_pago", "99"),
-            "condiciones_pago": d.get("condiciones_pago", "CONTADO"),
-            "cert_sat": c_sat,
-            "cert_emisor": d.get("cert_emisor", "00001000000000000000"),
-            "sello_sat": chunk_b64(s_sat),
-            "sello_emisor": chunk_b64(s_emi),
-            "cadena_original": chunk_b64(cadena_original),
-            "importe_letra": importe_letra,
-            "id_ccp": d.get("id_ccp", ""),
-            "remitente_nombre": self.emisor_nombre,
-            "remitente_rfc": self.emisor_rfc,
-            "fecha_salida": d.get("fecha", ""),
-            "domicilio_origen": d.get("domicilio_origen", "N/A"),
-            "destinatario_nombre": d.get("nombre_cliente", ""),
-            "destinatario_rfc": d.get("rfc_cliente", ""),
-            "fecha_llegada": d.get("fecha", ""),
-            "domicilio_destino": fallback_domicilio,
-            "leyenda_legal": d.get("leyenda_legal", self.leyenda_legal_db),
-            "info_material_peligroso": info_material_peligroso,
-        }
-
-        env = Environment(loader=FileSystemLoader(str(self.templates_dir)))
-        html_out = env.get_template("carta_porte.html").render(context)
-        pdf_path = self.storage_dir / f"{uuid}.pdf"
-        HTML(string=html_out, base_url=self.templates_dir.as_uri()).write_pdf(
-            str(pdf_path)
-        )
-
     def regenerar_todos_los_pdfs(self):
         from app.models.models import ReceivableInvoice
 
@@ -756,7 +602,70 @@ class BillingService:
         retenciones = float(impuestos_node[0].get("TotalImpuestosRetenidos", 0)) if impuestos_node and impuestos_node[0].get("TotalImpuestosRetenidos") else 0.0
 
         # 5. Armar el diccionario para la plantilla PDF
+        viaje = factura.trip
+        cliente_db = factura.client
+        subcliente_db = factura.sub_client or (viaje.sub_client if viaje else None)
+
+        raw_ref = " ".join(str(getattr(viaje, "referencia", "") or "").split()) if viaje else ""
+        if raw_ref.upper() in ["S/R", "N/A", "NONE", "NULL"]:
+            raw_ref = ""
+        booking_ref = (
+            " ".join(str(getattr(viaje, "booking_referencia", "") or "").split())
+            if viaje
+            else ""
+        )
+        ref_rebuild = raw_ref or booking_ref or "S/R"
+
+        # Extraer datos de Carta Porte del XML si existen
+        cp_node = root.xpath("//cartaporte31:CartaPorte", namespaces=ns)
+        cp_extra = {}
+        if cp_node:
+            cp = cp_node[0]
+            merc_nodes = root.xpath("//cartaporte31:Mercancias", namespaces=ns)
+            merc_item = root.xpath("//cartaporte31:Mercancia", namespaces=ns)
+            auto_nodes = root.xpath("//cartaporte31:Autotransporte", namespaces=ns)
+            veh_nodes = root.xpath("//cartaporte31:IdentificacionVehicular", namespaces=ns)
+            seg_nodes = root.xpath("//cartaporte31:Seguros", namespaces=ns)
+            rem_nodes = root.xpath("//cartaporte31:Remolque", namespaces=ns)
+            op_nodes = root.xpath("//cartaporte31:TiposFigura", namespaces=ns)
+
+            cp_extra = {
+                "id_ccp": cp.get("IdCCP", ""),
+                "distancia_total": cp.get("TotalDistRec", 0),
+                "peso_bruto": merc_nodes[0].get("PesoBrutoTotal", 0) if merc_nodes else 0,
+                "bienes_transp": merc_item[0].get("BienesTransp", "") if merc_item else "",
+                "cantidad": merc_item[0].get("Cantidad", "1") if merc_item else "1",
+                "descripcion_mercancia_pdf": (
+                    viaje.descripcion_mercancia.split("|")[-1].strip()
+                    if viaje and viaje.descripcion_mercancia
+                    else (merc_item[0].get("Descripcion", "") if merc_item else "")
+                ),
+                "es_material_peligroso": (
+                    (merc_item[0].get("MaterialPeligroso", "No").lower() in ["sí", "si"])
+                    if merc_item
+                    else False
+                ),
+                "cve_material_peligroso": merc_item[0].get("CveMaterialPeligroso", "") if merc_item else "",
+                "embalaje": merc_item[0].get("Embalaje", "") if merc_item else "",
+                "permiso_sct": auto_nodes[0].get("PermSCT", "") if auto_nodes else "",
+                "num_permiso": auto_nodes[0].get("NumPermisoSCT", "") if auto_nodes else "",
+                "config_vehicular": veh_nodes[0].get("ConfigVehicular", "") if veh_nodes else "",
+                "placas": veh_nodes[0].get("PlacaVM", "") if veh_nodes else "",
+                "anio_modelo": veh_nodes[0].get("AnioModeloVM", "") if veh_nodes else "",
+                "aseguradora": seg_nodes[0].get("AseguraRespCivil", "") if seg_nodes else "",
+                "poliza": seg_nodes[0].get("PolizaRespCivil", "") if seg_nodes else "",
+                "subtipo_remolque": rem_nodes[0].get("SubTipoRem", "") if len(rem_nodes) > 0 else "",
+                "placa_remolque_1": rem_nodes[0].get("Placa", "") if len(rem_nodes) > 0 else "",
+                "subtipo_remolque_2": rem_nodes[1].get("SubTipoRem", "") if len(rem_nodes) > 1 else "",
+                "placa_remolque_2": rem_nodes[1].get("Placa", "") if len(rem_nodes) > 1 else "",
+                "rfc_operador": op_nodes[0].get("RFCFigura", "") if op_nodes else "",
+                "nombre_operador": op_nodes[0].get("NombreFigura", "") if op_nodes else "",
+                "licencia": op_nodes[0].get("NumLicencia", "") if op_nodes else "",
+            }
+
+        # 5. Armar el diccionario para la plantilla PDF
         d = {
+            **cp_extra,
             "serie": root.get("Serie", ""),
             "folio": root.get("Folio", ""),
             "folio_interno": factura.folio_interno,
@@ -773,10 +682,33 @@ class BillingService:
             "rfc_cliente": rfc_receptor,
             "nombre_cliente": root.xpath("//cfdi:Receptor/@Nombre", namespaces=ns)[0],
             "cp_cliente": root.xpath("//cfdi:Receptor/@DomicilioFiscalReceptor", namespaces=ns)[0],
+            "direccion_cliente": getattr(cliente_db, "direccion_fiscal", "") or "",
             "regimen_cliente": root.xpath("//cfdi:Receptor/@RegimenFiscalReceptor", namespaces=ns)[0],
             "uso_cfdi": root.xpath("//cfdi:Receptor/@UsoCFDI", namespaces=ns)[0],
             "conceptos": conceptos_render,
             "leyenda_legal": self.leyenda_legal_db,
+            "referencia_cliente": ref_rebuild,
+            "contenedor_1": getattr(viaje, "contenedor_1", "") if viaje else "",
+            "contenedor_2": getattr(viaje, "contenedor_2", "") if viaje else "",
+            "tipo_operacion": (
+                str(getattr(viaje, "tipo_operacion", "nacional") or "nacional").lower()
+                if viaje
+                else "nacional"
+            ),
+            "booking_referencia": booking_ref,
+            "pedimento": (getattr(viaje, "pedimento", "") or "") if viaje else "",
+            "subcliente_nombre": getattr(subcliente_db, "nombre", "") if subcliente_db else "",
+            "subcliente_telefono": getattr(subcliente_db, "telefono", "") if subcliente_db else "",
+            "subcliente_correo": (
+                getattr(subcliente_db, "correo_electronico", getattr(subcliente_db, "correo", ""))
+                if subcliente_db
+                else ""
+            ),
+            "subcliente_direccion": (
+                getattr(subcliente_db, "direccion", "")
+                if subcliente_db
+                else (getattr(viaje, "destination", "") if viaje else "")
+            ),
         }
 
         # 6. Llamar al motor de diseño para crear el archivo .pdf
@@ -837,6 +769,71 @@ class BillingService:
 
         return viaje, cliente, unidad, operador, r1, r2
 
+    def _resolver_concepto_sat_y_referencia(
+        self,
+        viaje,
+        is_nominal: bool = False,
+        clave_override: Optional[str] = None,
+        descripcion_override: Optional[str] = None,
+    ) -> tuple[str, str, str]:
+        clave_servicio = str(
+            clave_override
+            or getattr(viaje, "sat_clave_servicio", "")
+            or "78101802"
+        ).strip()
+
+        raw_ref = " ".join(str(getattr(viaje, "referencia", "") or "").split())
+        if raw_ref.upper() in ["S/R", "N/A", "NONE", "NULL"]:
+            raw_ref = ""
+        ref_efectiva = raw_ref or " ".join(
+            str(getattr(viaje, "booking_referencia", "") or "").split()
+        )
+
+        if is_nominal:
+            desc_base = "FLETE NOMINAL"
+        else:
+            desc_limpia_override = " ".join(str(descripcion_override or "").split())
+            if desc_limpia_override and desc_limpia_override.upper() not in [
+                "FLETE DE CARGA GENERAL",
+                "FLETE CARGA GENERAL",
+                "SERVICIO",
+                "FACTURA LIBRE",
+            ]:
+                desc_base = desc_limpia_override
+            else:
+                registro_srv = (
+                    self.db.query(SatServiceType)
+                    .filter(
+                        SatServiceType.clave == clave_servicio,
+                        SatServiceType.activo == True,
+                    )
+                    .first()
+                )
+                registro_prod = (
+                    None
+                    if registro_srv
+                    else self.db.query(SatProduct)
+                    .filter(
+                        SatProduct.clave == clave_servicio,
+                        SatProduct.activo == True,
+                    )
+                    .first()
+                )
+
+                if registro_srv and getattr(registro_srv, "descripcion", "").strip():
+                    desc_base = registro_srv.descripcion.strip().upper()
+                elif registro_prod and getattr(registro_prod, "descripcion", "").strip():
+                    desc_base = registro_prod.descripcion.strip().upper()
+                else:
+                    desc_base = "FLETE DE CARGA GENERAL"
+
+        if not is_nominal and ref_efectiva and ref_efectiva.upper() not in desc_base.upper():
+            desc_final = f"{desc_base} - REF: {ref_efectiva}"
+        else:
+            desc_final = desc_base
+
+        return clave_servicio, desc_final, (ref_efectiva or "S/R")
+
     def _build_dict_from_models(
         self,
         viaje,
@@ -849,6 +846,8 @@ class BillingService:
         ocultar_montos=False,
         serie_forzada=None,
         folio_forzado=None,
+        clave_servicio_override=None,
+        descripcion_concepto_override=None,
     ) -> dict:
         tarifa = viaje.tariff
 
@@ -937,8 +936,13 @@ class BillingService:
             )
         # =========================================================================
 
-        desc_concepto_factura = (
-            "FLETE NOMINAL" if is_nominal else "FLETE DE CARGA GENERAL"
+        clave_servicio_final, desc_concepto_factura, ref_cliente_final = (
+            self._resolver_concepto_sat_y_referencia(
+                viaje=viaje,
+                is_nominal=is_nominal,
+                clave_override=clave_servicio_override,
+                descripcion_override=descripcion_concepto_override,
+            )
         )
         desc_concepto_pdf = desc_concepto_factura
 
@@ -994,8 +998,7 @@ class BillingService:
             ),
             "descripcion_concepto": desc_concepto_factura,
             "descripcion_concepto_pdf": desc_concepto_pdf,
-            "clave_prod_serv": getattr(viaje, "sat_clave_servicio", "78101802")
-            or "78101802",
+            "clave_prod_serv": clave_servicio_final,
             "rfc_cliente": getattr(cliente, "rfc", "") or "XAXX010101000",
             "nombre_cliente": getattr(cliente, "razon_social", "PUBLICO EN GENERAL"),
             "cp_cliente": getattr(cliente, "codigo_postal_fiscal", ""),
@@ -1059,7 +1062,7 @@ class BillingService:
             "descripcion_mercancia_pdf": desc_mercancia_fisica_pdf,
             "contenedor_1": getattr(viaje, "contenedor_1", ""),
             "contenedor_2": getattr(viaje, "contenedor_2", ""),
-            "referencia_cliente": getattr(viaje, "referencia", "S/R"),
+            "referencia_cliente": ref_cliente_final,
             "subcliente_nombre": (
                 getattr(
                     subcliente,
@@ -1105,12 +1108,16 @@ class BillingService:
             desc_extra += f" / {d['contenedor_2']}"
         if d.get("pedimento"):
             desc_extra += f" - Pedimento: {d['pedimento']}"
+        ref_xml = str(
+            d.get("referencia_cliente") or d.get("booking_referencia") or ""
+        ).strip()
+        if ref_xml and ref_xml not in ["S/R", "N/A"]:
+            desc_extra += f" - Ref: {ref_xml}"
 
         desc_mercancia_xml = html.escape(
-            str(d.get("descripcion_mercancia", ""))
+            (str(d.get("descripcion_mercancia", "")) + desc_extra)
             .replace(" | ", " - ")
             .replace("|", "-")
-            + desc_extra
         )
 
         es_exportacion = d.get("tipo_operacion", "nacional") == "exportacion"
@@ -1421,6 +1428,23 @@ class BillingService:
 
         total_str = f"{_clean_float(d.get('total', d.get('monto_total', 0))):,.2f}"
 
+        partes_extra = [f"Folio: {d.get('folio_interno', d.get('folio', ''))}"]
+        ref_pdf = str(
+            d.get("referencia_cliente") or d.get("booking_referencia") or ""
+        ).strip()
+        if ref_pdf and ref_pdf not in ["S/R", "N/A"]:
+            partes_extra.append(f"Ref: {ref_pdf}")
+        conts_pdf = " / ".join(
+            [
+                c
+                for c in [d.get("contenedor_1"), d.get("contenedor_2")]
+                if c and c != "N/A"
+            ]
+        )
+        if conts_pdf:
+            partes_extra.append(f"Cont: {conts_pdf}")
+        detalles_extra_str = " | ".join(partes_extra)
+
         conceptos_render = []
         for c in d.get("conceptos", []):
             precio_val = c.get("precio_unitario") or c.get("precioUnitario") or c.get("precio") or c.get("importe", 0)
@@ -1431,7 +1455,7 @@ class BillingService:
                 "cantidad": str(c.get("cantidad", "1.00")),
                 "unidad": c.get("clave_unidad") or c.get("claveUnidad") or c.get("unidad") or "E48",
                 "descripcion": c.get("descripcion", ""),
-                "detalles_extra": f"Folio: {d.get('folio_interno', d.get('folio', ''))}",
+                "detalles_extra": detalles_extra_str,
                 "precio": f"{_clean_float(precio_val):,.2f}",
                 "importe": f"{_clean_float(importe_val):,.2f}",
             })
@@ -1443,7 +1467,7 @@ class BillingService:
                     "cantidad": "1.00",
                     "unidad": "ACT" if "Pago" in d.get("descripcion_concepto", "") else "E48 - SRV",
                     "descripcion": d.get("descripcion_concepto_pdf", d.get("descripcion_concepto", "PAGO")),
-                    "detalles_extra": f"Folio: {d.get('folio', '')}",
+                    "detalles_extra": detalles_extra_str,
                     "precio": subtotal_str,
                     "importe": subtotal_str,
                 }
@@ -1655,6 +1679,13 @@ class BillingService:
 
         uuid_frontend = getattr(invoice_data, "uuid_relacionado", None)
 
+        conceptos_front = getattr(invoice_data, "conceptos", None) or []
+        primer_concepto = conceptos_front[0] if len(conceptos_front) > 0 else {}
+        clave_front = primer_concepto.get("claveProdServ") or primer_concepto.get(
+            "clave_prod_serv"
+        )
+        desc_front = primer_concepto.get("descripcion")
+
         viaje, cliente, unidad, operador, r1, r2 = self._obtener_datos_completos(
             invoice_data.viaje_id, buscar_tramo_carretera=True
         )
@@ -1668,6 +1699,8 @@ class BillingService:
             is_nominal=False,
             ocultar_montos=False,
             folio_forzado=getattr(invoice_data, "folio_forzado", None),
+            clave_servicio_override=clave_front,
+            descripcion_concepto_override=desc_front,
         )
 
         try:
@@ -1689,16 +1722,19 @@ class BillingService:
         monto_total = Decimal(str(_clean_float(data["total"])))
         dias_credito = getattr(cliente, "dias_credito", 0) if cliente else 0
 
-        factura = (
-            self.db.query(ReceivableInvoice)
-            .filter(
-                ReceivableInvoice.viaje_id == viaje.id,
-                ReceivableInvoice.is_nominal == False,
-                ReceivableInvoice.record_status != "E",
+        factura = None
+        if not uuid_frontend:
+            factura = (
+                self.db.query(ReceivableInvoice)
+                .filter(
+                    ReceivableInvoice.viaje_id == viaje.id,
+                    ReceivableInvoice.is_nominal == False,
+                    ReceivableInvoice.uuid.is_(None),
+                    ReceivableInvoice.record_status != "E",
+                )
+                .order_by(ReceivableInvoice.id.desc())
+                .first()
             )
-            .order_by(ReceivableInvoice.id.desc())
-            .first()
-        )
 
         if factura:
             if factura.status_sat in ["PROCESANDO", "PENDIENTE_TIMBRADO"]:
@@ -1710,7 +1746,7 @@ class BillingService:
                     ),
                 )
             factura.status_sat = "PROCESANDO"
-            factura.concepto = data["descripcion_concepto"]
+            factura.concepto = str(data["descripcion_concepto"])[:255]
             factura.monto_total = monto_total
             factura.subtotal = Decimal(str(_clean_float(data["subtotal"])))
             factura.iva = Decimal(str(_clean_float(data["iva"])))
@@ -1727,7 +1763,7 @@ class BillingService:
                 is_nominal=False,
                 status_sat="PROCESANDO",
                 estatus="pendiente",
-                concepto=data["descripcion_concepto"],
+                concepto=str(data["descripcion_concepto"])[:255],
                 monto_total=monto_total,
                 saldo_pendiente=monto_total,
                 subtotal=Decimal(str(_clean_float(data["subtotal"]))),
@@ -1784,6 +1820,7 @@ class BillingService:
             raise HTTPException(
                 status_code=500, detail=f"Fallo el timbrado ante el PAC. {str(e)}"
             )
+
 
     def _armar_xml_libre_sin_sello(self, d: dict, relacion_uuid: str = None) -> str:
         relacion_xml = ""
@@ -2346,6 +2383,7 @@ class BillingService:
                 status_code=500, detail=f"Fallo el timbrado ante el PAC: {str(e)}"
             )
 
+    
     def generar_factura_final_relacionada(
         self, invoice_data: ReceivableInvoiceCreate
     ) -> ReceivableInvoice:
@@ -2406,6 +2444,7 @@ class BillingService:
             .filter(
                 ReceivableInvoice.viaje_id == viaje.id,
                 ReceivableInvoice.is_nominal == False,
+                ReceivableInvoice.uuid.is_(None),
                 ReceivableInvoice.record_status != "E",
             )
             .order_by(ReceivableInvoice.id.desc())
@@ -2423,7 +2462,7 @@ class BillingService:
                 )
             factura.status_sat = "PROCESANDO"
             factura.uuid_relacionado = uuid_relacionado_real
-            factura.concepto = data["descripcion_concepto"]
+            factura.concepto = str(data["descripcion_concepto"])[:255]
             factura.monto_total = monto_total
             factura.subtotal = Decimal(str(_clean_float(data["subtotal"])))
             factura.iva = Decimal(str(_clean_float(data["iva"])))
@@ -2439,7 +2478,7 @@ class BillingService:
                 is_nominal=False,
                 status_sat="PROCESANDO",
                 estatus="pendiente",
-                concepto=data["descripcion_concepto"],
+                concepto=str(data["descripcion_concepto"])[:255],
                 monto_total=monto_total,
                 saldo_pendiente=monto_total,
                 subtotal=Decimal(str(_clean_float(data["subtotal"]))),
@@ -2500,7 +2539,7 @@ class BillingService:
             raise HTTPException(
                 status_code=500, detail=f"Error timbrando factura final en BD: {str(e)}"
             )
-            
+           
             
     def _resolver_motivo_cancelacion(
         self,

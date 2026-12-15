@@ -55,6 +55,7 @@ from app.models.models import (
     SystemConfig,
     SatLocationCode,
     SatProduct,
+    SatServiceType,
     ReceivableInvoicePayment,
     BankAccount,
 )
@@ -470,6 +471,71 @@ class CartaPorteService:
 
         return viaje, cliente, unidad, operador, r1, r2
 
+    def _resolver_concepto_sat_y_referencia(
+        self,
+        viaje,
+        is_nominal: bool = False,
+        clave_override: Optional[str] = None,
+        descripcion_override: Optional[str] = None,
+    ) -> tuple[str, str, str]:
+        clave_servicio = str(
+            clave_override
+            or getattr(viaje, "sat_clave_servicio", "")
+            or "78101802"
+        ).strip()
+
+        raw_ref = " ".join(str(getattr(viaje, "referencia", "") or "").split())
+        if raw_ref.upper() in ["S/R", "N/A", "NONE", "NULL"]:
+            raw_ref = ""
+        ref_efectiva = raw_ref or " ".join(
+            str(getattr(viaje, "booking_referencia", "") or "").split()
+        )
+
+        if is_nominal:
+            desc_base = "FLETE NOMINAL"
+        else:
+            desc_limpia_override = " ".join(str(descripcion_override or "").split())
+            if desc_limpia_override and desc_limpia_override.upper() not in [
+                "FLETE DE CARGA GENERAL",
+                "FLETE CARGA GENERAL",
+                "SERVICIO",
+                "FACTURA LIBRE",
+            ]:
+                desc_base = desc_limpia_override
+            else:
+                registro_srv = (
+                    self.db.query(SatServiceType)
+                    .filter(
+                        SatServiceType.clave == clave_servicio,
+                        SatServiceType.activo == True,
+                    )
+                    .first()
+                )
+                registro_prod = (
+                    None
+                    if registro_srv
+                    else self.db.query(SatProduct)
+                    .filter(
+                        SatProduct.clave == clave_servicio,
+                        SatProduct.activo == True,
+                    )
+                    .first()
+                )
+
+                if registro_srv and getattr(registro_srv, "descripcion", "").strip():
+                    desc_base = registro_srv.descripcion.strip().upper()
+                elif registro_prod and getattr(registro_prod, "descripcion", "").strip():
+                    desc_base = registro_prod.descripcion.strip().upper()
+                else:
+                    desc_base = "FLETE DE CARGA GENERAL"
+
+        if not is_nominal and ref_efectiva and ref_efectiva.upper() not in desc_base.upper():
+            desc_final = f"{desc_base} - REF: {ref_efectiva}"
+        else:
+            desc_final = desc_base
+
+        return clave_servicio, desc_final, (ref_efectiva or "S/R")
+
     def _build_dict_from_models(
         self,
         viaje,
@@ -482,6 +548,8 @@ class CartaPorteService:
         ocultar_montos=False,
         serie_forzada=None,
         folio_forzado=None,
+        clave_servicio_override=None,
+        descripcion_concepto_override=None,
     ) -> dict:
         tarifa = viaje.tariff
 
@@ -617,8 +685,13 @@ class CartaPorteService:
             )
         # =========================================================================
 
-        desc_concepto_factura = (
-            "FLETE NOMINAL" if is_nominal else "FLETE DE CARGA GENERAL"
+        clave_servicio_final, desc_concepto_factura, ref_cliente_final = (
+            self._resolver_concepto_sat_y_referencia(
+                viaje=viaje,
+                is_nominal=is_nominal,
+                clave_override=clave_servicio_override,
+                descripcion_override=descripcion_concepto_override,
+            )
         )
         desc_concepto_pdf = desc_concepto_factura
 
@@ -697,8 +770,7 @@ class CartaPorteService:
             # Descripciones
             "descripcion_concepto": desc_concepto_factura,
             "descripcion_concepto_pdf": desc_concepto_pdf,
-            "clave_prod_serv": getattr(viaje, "sat_clave_servicio", "78101802")
-            or "78101802",
+            "clave_prod_serv": clave_servicio_final,
             # Cliente y Destino
             "rfc_cliente": rfc_cli_final,
             "nombre_cliente": getattr(cliente, "razon_social", "PUBLICO EN GENERAL"),
@@ -770,7 +842,7 @@ class CartaPorteService:
             "descripcion_mercancia_pdf": desc_mercancia_fisica_pdf,
             "contenedor_1": getattr(viaje, "contenedor_1", ""),
             "contenedor_2": getattr(viaje, "contenedor_2", ""),
-            "referencia_cliente": getattr(viaje, "referencia", "S/R"),
+            "referencia_cliente": ref_cliente_final,
             "subcliente_nombre": (
                 getattr(
                     subcliente,
@@ -833,12 +905,17 @@ class CartaPorteService:
             desc_extra += f" / {d['contenedor_2']}"
         if d.get("pedimento"):
             desc_extra += f" - Pedimento: {d['pedimento']}"
+        ref_xml = str(
+            d.get("referencia_cliente") or d.get("booking_referencia") or ""
+        ).strip()
+        if ref_xml and ref_xml not in ["S/R", "N/A"]:
+            desc_extra += f" - Ref: {ref_xml}"
+
 
         desc_mercancia_xml = html.escape(
-            str(d.get("descripcion_mercancia", ""))
+            (str(d.get("descripcion_mercancia", "")) + desc_extra)
             .replace(" | ", " - ")
             .replace("|", "-")
-            + desc_extra
         )
 
         es_exportacion = d.get("tipo_operacion", "nacional") == "exportacion"
@@ -1181,6 +1258,22 @@ class CartaPorteService:
         retenciones_str = f"{_clean_float(d.get('retenciones', 0)):,.2f}"
         total_str = f"{_clean_float(d.get('total', 0)):,.2f}"
 
+        partes_extra = [f"Folio: {d.get('folio_interno', d.get('folio', ''))}"]
+        ref_pdf = str(
+            d.get("referencia_cliente") or d.get("booking_referencia") or ""
+        ).strip()
+        if ref_pdf and ref_pdf not in ["S/R", "N/A"]:
+            partes_extra.append(f"Ref: {ref_pdf}")
+        conts_pdf = " / ".join(
+            [
+                c
+                for c in [d.get("contenedor_1"), d.get("contenedor_2")]
+                if c and c != "N/A"
+            ]
+        )
+        if conts_pdf:
+            partes_extra.append(f"Cont: {conts_pdf}")
+
         conceptos_render = [
             {
                 "clave": d.get("clave_prod_serv", "78101802"),
@@ -1193,7 +1286,7 @@ class CartaPorteService:
                 "descripcion": d.get(
                     "descripcion_concepto_pdf", d.get("descripcion_concepto", "PAGO")
                 ),
-                "detalles_extra": f"Folio: {d.get('folio', '')}",
+                "detalles_extra": " | ".join(partes_extra),
                 "precio": subtotal_str,
                 "importe": subtotal_str,
             }
@@ -1391,12 +1484,21 @@ class CartaPorteService:
                 status_code=500, detail=f"Error timbrando factura nominal: {str(e)}"
             )
 
+    
+    
     def generar_carta_porte_one_shot(
         self, invoice_data: ReceivableInvoiceCreate
     ) -> ReceivableInvoice:
         # --- NUEVO: Extraemos el UUID de la pantalla (Refacturación) ---
         uuid_frontend = getattr(invoice_data, "uuid_relacionado", None)
         # ----------------------------------------------------------------
+
+        conceptos_front = getattr(invoice_data, "conceptos", None) or []
+        primer_concepto = conceptos_front[0] if len(conceptos_front) > 0 else {}
+        clave_front = primer_concepto.get("claveProdServ") or primer_concepto.get(
+            "clave_prod_serv"
+        )
+        desc_front = primer_concepto.get("descripcion")
 
         viaje, cliente, unidad, operador, r1, r2 = self._obtener_datos_completos(
             invoice_data.viaje_id, buscar_tramo_carretera=True
@@ -1411,6 +1513,8 @@ class CartaPorteService:
             is_nominal=False,
             ocultar_montos=False,
             folio_forzado=getattr(invoice_data, "folio_forzado", None),
+            clave_servicio_override=clave_front,
+            descripcion_concepto_override=desc_front,
         )
 
         try:
@@ -1436,16 +1540,19 @@ class CartaPorteService:
         monto_total = Decimal(str(_clean_float(data["total"])))
         dias_credito = getattr(cliente, "dias_credito", 0) if cliente else 0
 
-        factura = (
-            self.db.query(ReceivableInvoice)
-            .filter(
-                ReceivableInvoice.viaje_id == viaje.id,
-                ReceivableInvoice.is_nominal == False,
-                ReceivableInvoice.record_status != "E",
+        factura = None
+        if not uuid_frontend:
+            factura = (
+                self.db.query(ReceivableInvoice)
+                .filter(
+                    ReceivableInvoice.viaje_id == viaje.id,
+                    ReceivableInvoice.is_nominal == False,
+                    ReceivableInvoice.uuid.is_(None),
+                    ReceivableInvoice.record_status != "E",
+                )
+                .order_by(ReceivableInvoice.id.desc())
+                .first()
             )
-            .order_by(ReceivableInvoice.id.desc())
-            .first()
-        )
 
         if factura:
             if factura.status_sat == "PENDIENTE_TIMBRADO":
@@ -1457,7 +1564,7 @@ class CartaPorteService:
                     ),
                 )
             factura.status_sat = "PROCESANDO"
-            factura.concepto = data["descripcion_concepto"]
+            factura.concepto = str(data["descripcion_concepto"])[:255]
             factura.monto_total = monto_total
             factura.subtotal = Decimal(str(_clean_float(data["subtotal"])))
             factura.iva = Decimal(str(_clean_float(data["iva"])))
@@ -1476,7 +1583,7 @@ class CartaPorteService:
                 is_nominal=False,
                 status_sat="PROCESANDO",
                 estatus="pendiente",
-                concepto=data["descripcion_concepto"],
+                concepto=str(data["descripcion_concepto"])[:255],
                 monto_total=monto_total,
                 saldo_pendiente=monto_total,
                 subtotal=Decimal(str(_clean_float(data["subtotal"]))),
@@ -1538,6 +1645,8 @@ class CartaPorteService:
             raise HTTPException(
                 status_code=500, detail=f"Fallo el timbrado ante el PAC. {str(e)}"
             )
+
+
 
     def generar_factura_final_relacionada(
         self, invoice_data: ReceivableInvoiceCreate
@@ -1601,6 +1710,7 @@ class CartaPorteService:
             .filter(
                 ReceivableInvoice.viaje_id == viaje.id,
                 ReceivableInvoice.is_nominal == False,
+                ReceivableInvoice.uuid.is_(None),
                 ReceivableInvoice.record_status != "E",
             )
             .order_by(ReceivableInvoice.id.desc())
@@ -1608,17 +1718,17 @@ class CartaPorteService:
         )
 
         if factura:
-            if factura.status_sat == "PENDIENTE_TIMBRADO":
+            if factura.status_sat in ["PROCESANDO", "PENDIENTE_TIMBRADO"]:
                 raise HTTPException(
-                    status_code=202,
+                    status_code=409,
                     detail=(
-                        f"La factura {factura.folio_interno} sigue en PENDIENTE_TIMBRADO. "
-                        "No se generará otro timbre hasta conciliar/reintentar ese registro."
+                        f"La factura {factura.folio_interno} ya está en proceso de timbrado o pendiente. "
+                        "Por favor NO dé doble clic y espere la respuesta del sistema."
                     ),
                 )
             factura.status_sat = "PROCESANDO"
             factura.uuid_relacionado = uuid_relacionado_real
-            factura.concepto = data["descripcion_concepto"]
+            factura.concepto = str(data["descripcion_concepto"])[:255]
             factura.monto_total = monto_total
             factura.subtotal = Decimal(str(_clean_float(data["subtotal"])))
             factura.iva = Decimal(str(_clean_float(data["iva"])))
@@ -1634,7 +1744,7 @@ class CartaPorteService:
                 is_nominal=False,
                 status_sat="PROCESANDO",
                 estatus="pendiente",
-                concepto=data["descripcion_concepto"],
+                concepto=str(data["descripcion_concepto"])[:255],   
                 monto_total=monto_total,
                 saldo_pendiente=monto_total,
                 subtotal=Decimal(str(_clean_float(data["subtotal"]))),
