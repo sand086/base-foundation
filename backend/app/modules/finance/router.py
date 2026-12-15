@@ -434,6 +434,10 @@ def get_receivable_invoices(
             response.append(
                 {
                     "id": inv.id,
+                    "viaje_id": inv.viaje_id,
+                    "sub_client_id": inv.sub_client_id,
+                    "metodo_pago": getattr(inv, "metodo_pago", None),
+                    "forma_pago": getattr(inv, "forma_pago", None),
                     "uuid": inv.uuid,
                     "uuid_relacionado": inv.uuid_relacionado,
                     "folio_interno": folio_display,
