@@ -152,27 +152,95 @@ def generar_factura_libre(invoice_data: dict, db: Session = Depends(get_db)):
 # ==============================================================
 # NUEVO: ENDPOINT EXCLUSIVO PARA FACTURAS CXC PROVISIONALES
 # ==============================================================
+
+    
+    
 @router.post("/stamp/invoice/{invoice_id}", response_model=dict)
-def stamp_existing_free_invoice(invoice_id: int, db: Session = Depends(get_db)):
+def stamp_existing_free_invoice(
+    invoice_id: int,
+    forzar_retimbrado: bool = False,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(RequirePermission("sat:stamp_cfdi")),
+):
     """
-    Endpoint Exclusivo para timbrar Facturas Libres (CxC) que ya existen en la BD como provisionales.
-    No requiere datos del frontend, los lee de la base de datos.
+    Timbra una factura (Libre o Carta Porte) que existe en BD como provisional/error.
+    Antes de timbrar revisa disco y protege contra doble timbre si está en PROCESANDO.
     """
+    verificar_doble_clic(f"stamp_existing_invoice_{invoice_id}")
     service = BillingService(db)
     try:
-        factura = service.timbrar_factura_existente(invoice_id)
+        factura = service.timbrar_factura_existente(
+            invoice_id, forzar_retimbrado=forzar_retimbrado
+        )
         return {
             "status": "success",
-            "message": "Factura independiente timbrada exitosamente",
+            "message": f"Factura {factura.folio_interno} timbrada exitosamente",
             "data": {
                 "factura_id": factura.id,
+                "folio_interno": factura.folio_interno,
                 "uuid": factura.uuid,
+                "pdf_url": getattr(factura, "pdf_url", None),
                 "xml_url": getattr(factura, "xml_url", None),
             },
         }
+    except HTTPException:
+        raise
     except Exception as e:
         custom_error = parse_sat_error(e)
         raise HTTPException(status_code=400, detail=custom_error)
+
+
+@router.post("/invoice/{invoice_id}/auto-recover", response_model=dict)
+def auto_recover_provisional_invoice(
+    invoice_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(RequirePermission("sat:stamp_cfdi")),
+):
+    """
+    Busca automáticamente en storage/xml_timbrados si el XML de una factura
+    PROVISIONAL/PROCESANDO sí alcanzó a guardarse en disco y la concilia.
+    """
+    service = BillingService(db)
+    try:
+        return service.auto_recuperar_factura_disco(invoice_id)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Error al buscar XML en servidor: {str(e)}"
+        )
+
+
+@router.post("/invoice/{invoice_id}/reconcile-xml", response_model=dict)
+async def reconcile_invoice_with_pac_xml(
+    invoice_id: int,
+    xml_file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(RequirePermission("sat:stamp_cfdi")),
+):
+    """
+    Concilia una factura PROVISIONAL / PROCESANDO / PENDIENTE_TIMBRADO subiendo
+    el archivo XML oficial descargado del portal del PAC.
+    """
+    filename = (xml_file.filename or "").lower()
+    if not filename.endswith(".xml"):
+        raise HTTPException(
+            status_code=400, detail="Debes seleccionar un archivo con extensión .xml."
+        )
+
+    cfdi_bytes = await xml_file.read()
+    if not cfdi_bytes:
+        raise HTTPException(status_code=400, detail="El archivo XML está vacío.")
+
+    service = BillingService(db)
+    try:
+        return service.conciliar_factura_con_xml_pac(invoice_id, cfdi_bytes)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Error al conciliar factura con XML: {str(e)}"
+        )
 
 
 # ==============================================================

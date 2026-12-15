@@ -1093,7 +1093,12 @@ class CartaPorteService:
             error,
         )
 
-    def _importar_comprobante_ws(self, data, relacion_uuid=None):
+    def _importar_comprobante_ws(
+        self,
+        data,
+        relacion_uuid=None,
+        factura_db: Optional[ReceivableInvoice] = None,
+    ):
         logger.info("Generando XML Carta Porte y enviando al PAC...")
         xml_base = self._armar_xml_sin_sello(data, relacion_uuid)
 
@@ -1140,6 +1145,24 @@ class CartaPorteService:
             )
 
             self._guardar_xml_disco(cfdi_bytes, uuid_timbrado)
+
+            if factura_db is not None:
+                try:
+                    root_tmp = etree.fromstring(cfdi_bytes)
+                    s_real = root_tmp.get("Serie")
+                    f_real = root_tmp.get("Folio")
+                    if s_real and f_real:
+                        factura_db.folio_interno = f"{s_real}-{f_real}"
+                except Exception:
+                    pass
+                factura_db.uuid = uuid_timbrado
+                factura_db.status_sat = "TIMBRADA"
+                factura_db.pdf_url = f"/api/sat/invoice/{uuid_timbrado}/pdf"
+                factura_db.xml_url = f"/api/sat/invoice/{uuid_timbrado}/xml"
+                if factura_db.trip:
+                    factura_db.trip.uuid_fiscal = uuid_timbrado
+                    factura_db.trip.estatus = "facturado"
+                self.db.commit()
 
             try:
                 root = etree.fromstring(cfdi_bytes)
@@ -1446,7 +1469,7 @@ class CartaPorteService:
         self.db.refresh(nueva_factura)
 
         try:
-            resultado_pac = self._importar_comprobante_ws(data, relacion_uuid=None)
+            resultado_pac = self._importar_comprobante_ws(data, relacion_uuid=None, factura_db=nueva_factura)
             uuid_generado = getattr(resultado_pac, "uuid", None)
 
             # --- NUEVO: El XML manda. Obligamos a la BD a adoptar el folio legal ---
@@ -1604,7 +1627,7 @@ class CartaPorteService:
         try:
             # --- NUEVO: Pasamos el UUID al motor XML para generar el nodo 04 ---
             resultado_pac = self._importar_comprobante_ws(
-                data, relacion_uuid=uuid_frontend
+                data, relacion_uuid=uuid_frontend, factura_db=factura
             )
             # -------------------------------------------------------------------
 
@@ -1772,7 +1795,7 @@ class CartaPorteService:
 
         try:
             resultado_pac = self._importar_comprobante_ws(
-                data, relacion_uuid=uuid_relacionado_real
+                data, relacion_uuid=uuid_relacionado_real, factura_db=factura
             )
             uuid_generado = getattr(resultado_pac, "uuid", None)
 

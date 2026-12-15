@@ -438,6 +438,8 @@ def get_receivable_invoices(
                     "sub_client_id": inv.sub_client_id,
                     "metodo_pago": getattr(inv, "metodo_pago", None),
                     "forma_pago": getattr(inv, "forma_pago", None),
+                    "status_sat": inv.status_sat,
+                    "detalle_sat": inv.detalle_sat,
                     "uuid": inv.uuid,
                     "uuid_relacionado": inv.uuid_relacionado,
                     "folio_interno": folio_display,
