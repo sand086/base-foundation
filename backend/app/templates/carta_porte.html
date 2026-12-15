@@ -527,11 +527,16 @@
                 >Contenedores y Referencia</span
               >
               <span class="bold text-dark">
-                {% if contenedor_1 and contenedor_1 != 'N/A' %} CONTENEDOR 1: {{
-                contenedor_1 }} {% endif %} {% if contenedor_2 and contenedor_2
-                != 'N/A' %} | CONTENEDOR 2: {{ contenedor_2 }} {% endif %} {% if
-                referencia_cliente and referencia_cliente != 'S/R' %} | REF
-                CLIENTE: {{ referencia_cliente }} {% endif %}
+                {%- set ref_visible = referencia_cliente if (referencia_cliente
+                and referencia_cliente not in ['S/R', 'N/A']) else
+                booking_referencia -%} {%- set ns = namespace(partes=[]) -%} {%-
+                if contenedor_1 and contenedor_1 != 'N/A' -%}{%- set ns.partes =
+                ns.partes + ['CONTENEDOR 1: ' ~ contenedor_1] -%}{%- endif -%}
+                {%- if contenedor_2 and contenedor_2 != 'N/A' -%}{%- set
+                ns.partes = ns.partes + ['CONTENEDOR 2: ' ~ contenedor_2] -%}{%-
+                endif -%} {%- if ref_visible -%}{%- set ns.partes = ns.partes +
+                ['REF CLIENTE: ' ~ ref_visible] -%}{%- endif -%} {{ ns.partes |
+                join(' | ') if ns.partes else 'S/R' }}
               </span>
             </td>
           </tr>
@@ -578,7 +583,9 @@
             <td width="33%">
               <span class="grid-label">Booking / Referencia</span>
               <span class="bold text-dark"
-                >{{ booking_referencia if booking_referencia else 'N/A' }}</span
+                >{{ booking_referencia if booking_referencia else
+                (referencia_cliente if (referencia_cliente and
+                referencia_cliente not in ['S/R', 'N/A']) else 'N/A') }}</span
               >
             </td>
             <td width="34%">

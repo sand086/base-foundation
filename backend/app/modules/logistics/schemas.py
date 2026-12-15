@@ -685,6 +685,7 @@ class ReceivableInvoiceCreate(BaseModel):
     metodo_pago: str = Field(default="PUE", pattern="^(PUE|PPD)$")
     forma_pago: str = Field(default="03")
     uso_cfdi: str = Field(default="G03")
+    conceptos: Optional[List[dict]] = Field(default=None)
 
     motivo_cancelacion: Optional[str] = None
     acuse_cancelacion_url: Optional[str] = None
