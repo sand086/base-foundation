@@ -834,6 +834,7 @@ class BillingService:
 
         return clave_servicio, desc_final, (ref_efectiva or "S/R")
 
+   
     def _build_dict_from_models(
         self,
         viaje,
@@ -848,6 +849,7 @@ class BillingService:
         folio_forzado=None,
         clave_servicio_override=None,
         descripcion_concepto_override=None,
+        exclude_invoice_id=None,
     ) -> dict:
         tarifa = viaje.tariff
 
@@ -924,11 +926,14 @@ class BillingService:
         # =========================================================================
         # 🛡️ CERO RECICLAJE DE FOLIOS: REGLA ATÓMICA ABSOLUTA
         # =========================================================================
-        factura_duplicada = (
-            self.db.query(ReceivableInvoice)
-            .filter(ReceivableInvoice.folio_interno == folio_interno)
-            .first()
+        query_duplicada = self.db.query(ReceivableInvoice).filter(
+            ReceivableInvoice.folio_interno == folio_interno
         )
+        if exclude_invoice_id is not None:
+            query_duplicada = query_duplicada.filter(
+                ReceivableInvoice.id != exclude_invoice_id
+            )
+        factura_duplicada = query_duplicada.first()
         if factura_duplicada:
             raise HTTPException(
                 status_code=409,
@@ -1083,7 +1088,7 @@ class BillingService:
             "booking_referencia": getattr(viaje, "booking_referencia", "") or "",
             "pedimento": getattr(viaje, "pedimento", "") or "",
         }
-
+   
     # =========================================================================
     # LÓGICA CARTA PORTE (LOGÍSTICA)
     # =========================================================================
@@ -1236,7 +1241,13 @@ class BillingService:
     </cfdi:Complemento>
 </cfdi:Comprobante>""".strip()
 
-    def _importar_comprobante_ws(self, data, relacion_uuid=None):
+   
+    def _importar_comprobante_ws(
+        self,
+        data,
+        relacion_uuid=None,
+        factura_db: Optional[ReceivableInvoice] = None,
+    ):
         logger.info("Generando XML Carta Porte y enviando al PAC...")
 
         # =================================================================
@@ -1319,6 +1330,24 @@ class BillingService:
 
             self._guardar_xml_disco(cfdi_bytes, uuid_timbrado)
 
+            if factura_db is not None:
+                try:
+                    root_tmp = etree.fromstring(cfdi_bytes)
+                    s_real = root_tmp.get("Serie")
+                    f_real = root_tmp.get("Folio")
+                    if s_real and f_real:
+                        factura_db.folio_interno = f"{s_real}-{f_real}"
+                except Exception:
+                    pass
+                factura_db.uuid = uuid_timbrado
+                factura_db.status_sat = "TIMBRADA"
+                factura_db.pdf_url = f"/api/sat/invoice/{uuid_timbrado}/pdf"
+                factura_db.xml_url = f"/api/sat/invoice/{uuid_timbrado}/xml"
+                if factura_db.trip:
+                    factura_db.trip.uuid_fiscal = uuid_timbrado
+                    factura_db.trip.estatus = "facturado"
+                self.db.commit()
+
             try:
                 root = etree.fromstring(cfdi_bytes)
                 ns = {
@@ -1379,7 +1408,7 @@ class BillingService:
             raise HTTPException(
                 status_code=500, detail=f"Error al timbrar Carta Porte: {str(e)}"
             )
-
+   
     def _generar_pdf_con_diseno(
         self,
         d: dict,
@@ -1548,6 +1577,286 @@ class BillingService:
             str(pdf_path)
         )
 
+
+
+    def _armar_xml_libre_sin_sello(self, d: dict, relacion_uuid: str = None) -> str:
+        relacion_xml = ""
+        if relacion_uuid:
+            relacion_xml = f'\n    <cfdi:CfdiRelacionados TipoRelacion="{d.get("tipo_relacion", "04")}">\n        <cfdi:CfdiRelacionado UUID="{str(relacion_uuid).strip()}" />\n    </cfdi:CfdiRelacionados>'
+
+        # 🛠️ FIX CFDI40119 BLINDADO: Redondear a 2 decimales y forzar el Total matemático exacto
+        subtotal_float = round(float(d["subtotal"]), 2)
+        iva_float = round(float(d["iva"]), 2)
+        ret_float = round(float(d["retenciones"]), 2)
+        
+        total_calculado = round(subtotal_float + iva_float - ret_float, 2)
+        d["total"] = f"{total_calculado:.2f}"
+
+        # 1. Armar nodos de impuestos a nivel CONCEPTO iterando el arreglo
+        conceptos_xml = ""
+        for c in d.get("conceptos", []):
+            imp_c = float(c.get("importe", 0))
+            iva_c = imp_c * 0.16 if iva_float > 0 else 0
+            ret_c = imp_c * 0.04 if ret_float > 0 else 0
+
+            traslados_xml = f'<cfdi:Traslados><cfdi:Traslado Base="{imp_c:.2f}" Impuesto="002" TipoFactor="Tasa" TasaOCuota="0.160000" Importe="{iva_c:.2f}" /></cfdi:Traslados>' if iva_c > 0 else ""
+            retenciones_xml = f'<cfdi:Retenciones><cfdi:Retencion Base="{imp_c:.2f}" Impuesto="002" TipoFactor="Tasa" TasaOCuota="0.040000" Importe="{ret_c:.2f}" /></cfdi:Retenciones>' if ret_c > 0 else ""
+
+            impuestos_xml = ""
+            if traslados_xml or retenciones_xml:
+                impuestos_xml = f"<cfdi:Impuestos>\n                {traslados_xml}\n                {retenciones_xml}\n            </cfdi:Impuestos>"
+
+            obj_imp = "02" if impuestos_xml else "01"
+            
+            # Tolerancia a diferentes formatos
+            clave = html.escape(str(c.get("clave_prod_serv", c.get("claveProdServ", c.get("clave", "84111506")))))
+            unidad = html.escape(str(c.get("clave_unidad", c.get("claveUnidad", c.get("unidad", "E48")))))
+            desc = html.escape(str(c.get("descripcion", "Servicio")).replace(" | ", " - ").replace("|", "-"))
+            cant = float(c.get("cantidad", 1))
+            pu = float(c.get("precio_unitario", c.get("precioUnitario", c.get("precio", imp_c))))
+
+            conceptos_xml += f"""
+        <cfdi:Concepto ClaveProdServ="{clave}" NoIdentificacion="001" Cantidad="{cant:.2f}" ClaveUnidad="{unidad}" Unidad="SRV" Descripcion="{desc}" ValorUnitario="{pu:.2f}" Importe="{imp_c:.2f}" ObjetoImp="{obj_imp}">
+            {impuestos_xml}
+        </cfdi:Concepto>"""
+
+        # 2. Armar nodos de impuestos a nivel GLOBAL (Totales)
+        global_traslados = f'<cfdi:Traslados><cfdi:Traslado Base="{subtotal_float:.2f}" Impuesto="002" TipoFactor="Tasa" TasaOCuota="0.160000" Importe="{iva_float:.2f}" /></cfdi:Traslados>' if iva_float > 0 else ""
+        global_retenciones = f'<cfdi:Retenciones><cfdi:Retencion Impuesto="002" Importe="{ret_float:.2f}" /></cfdi:Retenciones>' if ret_float > 0 else ""
+
+        global_impuestos = ""
+        if global_traslados or global_retenciones:
+            attr_ret = f' TotalImpuestosRetenidos="{ret_float:.2f}"' if ret_float > 0 else ""
+            attr_tras = f' TotalImpuestosTrasladados="{iva_float:.2f}"' if iva_float > 0 else ""
+            global_impuestos = f"<cfdi:Impuestos{attr_ret}{attr_tras}>\n        {global_retenciones}\n        {global_traslados}\n    </cfdi:Impuestos>"
+
+        return f"""<?xml version="1.0" encoding="UTF-8"?>
+<cfdi:Comprobante xmlns:cfdi="http://www.sat.gob.mx/cfd/4" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.sat.gob.mx/cfd/4 http://www.sat.gob.mx/sitio_internet/cfd/4/cfdv40.xsd" Version="4.0" Fecha="{d['fecha']}" Serie="{d['serie']}" Folio="{d['folio']}" FormaPago="{d.get('forma_pago', '99')}" CondicionesDePago="{d.get('condiciones_pago', 'CONTADO')}" SubTotal="{d['subtotal']}" Moneda="{d.get('moneda', 'MXN')}" TipoCambio="{d.get('tc', '1')}" Total="{d['total']}" TipoDeComprobante="I" Exportacion="01" MetodoPago="{d.get('metodo_pago', 'PPD')}" LugarExpedicion="{self.emisor_cp}">{relacion_xml}
+    <cfdi:Emisor Rfc="{xml_clean(self.emisor_rfc)}" Nombre="{xml_clean(self.emisor_nombre)}" RegimenFiscal="{self.emisor_regimen}" />
+    <cfdi:Receptor Rfc="{xml_clean(d['rfc_cliente'])}" Nombre="{xml_clean(d['nombre_cliente'])}" DomicilioFiscalReceptor="{d['cp_cliente']}" RegimenFiscalReceptor="{d['regimen_cliente']}" UsoCFDI="{d['uso_cfdi']}" />
+    <cfdi:Conceptos>{conceptos_xml}
+    </cfdi:Conceptos>
+    {global_impuestos}
+</cfdi:Comprobante>""".strip()
+
+    
+    def timbrar_factura_existente(
+        self, invoice_id: int, forzar_retimbrado: bool = False
+    ) -> ReceivableInvoice:
+        """
+        Intenta timbrar una factura que ya fue creada en la BD pero que se quedó
+        en ERROR_SAT, PENDIENTE_TIMBRADO o como borrador.
+        """
+        from app.modules.logistics.schemas import SatCfdiPayload
+        from fastapi import HTTPException
+
+        # 1. Buscar la factura en la BD
+        factura = (
+            self.db.query(ReceivableInvoice)
+            .filter(ReceivableInvoice.id == invoice_id)
+            .first()
+        )
+        if not factura:
+            raise HTTPException(
+                status_code=404, detail="Factura no encontrada en la base de datos."
+            )
+
+        # 2. Validar que sea elegible para timbrarse
+        if factura.status_sat == "TIMBRADA" and factura.uuid:
+            raise HTTPException(
+                status_code=400,
+                detail=f"La factura {factura.folio_interno} ya se encuentra timbrada.",
+            )
+        if factura.record_status == "E" or factura.estatus == "cancelado":
+            raise HTTPException(
+                status_code=400,
+                detail="No puedes timbrar una factura eliminada o cancelada.",
+            )
+
+        # 2.1 Intentar recuperar primero de disco por si ya se había timbrado antes de un corte
+        try:
+            self.auto_recuperar_factura_disco(invoice_id)
+            self.db.refresh(factura)
+            if factura.uuid:
+                return factura
+        except HTTPException:
+            pass
+
+        # 2.2 Bloquear retimbrado accidental si quedó colgada esperando respuesta del PAC
+        if (
+            factura.status_sat in ["PROCESANDO", "PENDIENTE_TIMBRADO"]
+            and not forzar_retimbrado
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"La factura {factura.folio_interno} quedó en estatus '{factura.status_sat}'. "
+                    "Antes de reenviarla al SAT, abre 'Conciliar / Recuperar SAT' para subir el XML del PAC "
+                    "o confirma que no existe en el PAC para forzar el retimbrado."
+                ),
+            )
+
+        factura.status_sat = "PROCESANDO"
+        self.db.commit()
+
+        # 3. Extraer folio y serie de la factura existente
+        serie_parts = str(factura.folio_interno).split("-")
+        serie_forzada = serie_parts[0] if len(serie_parts) > 1 else "F"
+        folio_forzado = (
+            serie_parts[1] if len(serie_parts) > 1 else factura.folio_interno
+        )
+
+        # CASO A: Es una FACTURA LIBRE (No está ligada a un viaje)
+        if not factura.viaje_id:
+            cliente = factura.client
+
+            # Buscamos la clave guardada en la factura, si no existe usamos el default 84111506
+            clave_sat = getattr(factura, "sat_clave_servicio", getattr(factura, "clave_prod_serv", "84111506")) or "84111506"
+
+            # 🛠️ FIX CFDI40119: Recalcular el total redondeando a 2 decimales cada concepto primero
+            sub_r = round(float(factura.subtotal), 2)
+            iva_r = round(float(factura.iva), 2)
+            ret_r = round(float(factura.retenciones), 2)
+            total_r = sub_r + iva_r - ret_r
+
+            data = {
+                "serie": serie_forzada,
+                "folio": folio_forzado,
+                "folio_interno": factura.folio_interno,
+                "fecha": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+                "subtotal": f"{sub_r:.2f}",
+                "iva": f"{iva_r:.2f}",
+                "retenciones": f"{ret_r:.2f}",
+                "total": f"{total_r:.2f}",
+                "forma_pago": factura.forma_pago
+                or getattr(cliente, "forma_pago", "99")
+                or "99",
+                "metodo_pago": factura.metodo_pago
+                or getattr(cliente, "metodo_pago", "PPD")
+                or "PPD",
+                "moneda": str(factura.moneda).split(".")[-1] if factura.moneda else "MXN",
+                "condiciones_pago": (
+                    f"EN {cliente.dias_credito or 0} DIAS"
+                    if getattr(cliente, "dias_credito", 0) > 0
+                    else "CONTADO"
+                ),
+                "descripcion_concepto": factura.concepto,
+                "clave_prod_serv": clave_sat,
+                "conceptos": [
+                    {
+                        "clave": clave_sat,
+                        "descripcion": factura.concepto or "SERVICIOS",
+                        "cantidad": "1.00",
+                        "unidad": "E48",
+                        "precio": f"{sub_r:.2f}",
+                        "importe": f"{sub_r:.2f}",
+                    }
+                ],
+                "rfc_cliente": (cliente.rfc or "XAXX010101000").strip().upper(),
+                "nombre_cliente": cliente.razon_social or "PUBLICO EN GENERAL",
+                "cp_cliente": cliente.codigo_postal_fiscal or self.emisor_cp,
+                "regimen_cliente": cliente.regimen_fiscal or "601",
+                "uso_cfdi": cliente.uso_cfdi or "G03",
+            }
+            try:
+                resultado_pac = self._importar_factura_libre_ws(
+                    data,
+                    relacion_uuid=factura.uuid_relacionado,
+                    factura_db=factura,
+                )
+                factura.uuid = resultado_pac.uuid
+                factura.status_sat = "TIMBRADA"
+                factura.pdf_url = f"/api/sat/invoice/{factura.uuid}/pdf"
+                factura.xml_url = f"/api/sat/invoice/{factura.uuid}/xml"
+                self.db.commit()
+                return factura
+            except Exception as e:
+                if is_pac_timeout_error(e):
+                    self._marcar_timbrado_pendiente(
+                        factura, e, data, factura.uuid_relacionado
+                    )
+                    raise HTTPException(
+                        status_code=202,
+                        detail="Timeout del PAC. La factura quedó en PENDIENTE_TIMBRADO.",
+                    )
+
+                factura.status_sat = "ERROR_SAT"
+                factura.detalle_sat = str(e)
+                self.db.commit()
+                raise HTTPException(
+                    status_code=500, detail=f"Fallo el timbrado libre: {str(e)}"
+                )
+
+        # CASO B: Es una CARTA PORTE (Nominal, One Shot o Relacionada)
+        else:
+            viaje, cliente, unidad, operador, r1, r2 = self._obtener_datos_completos(
+                factura.viaje_id, buscar_tramo_carretera=True
+            )
+
+            raw_data = self._build_dict_from_models(
+                viaje,
+                cliente,
+                unidad,
+                operador,
+                r1,
+                r2,
+                is_nominal=factura.is_nominal,
+                ocultar_montos=False,
+                serie_forzada=serie_forzada,
+                folio_forzado=folio_forzado,
+                exclude_invoice_id=factura.id,
+            )
+
+            try:
+                validador = SatCfdiPayload(**raw_data)
+                data = {**raw_data, **validador.model_dump()}
+                # 🛡️ FIX AMPERSAND (&)
+                if raw_data.get("rfc_cliente"):
+                    data["rfc_cliente"] = raw_data["rfc_cliente"]
+                if raw_data.get("nombre_cliente"):
+                    data["nombre_cliente"] = raw_data["nombre_cliente"]
+            except ValidationError as e:
+                factura.status_sat = "ERROR_SAT"
+                self.db.commit()
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Error validando Carta Porte: {e.errors()[0]['msg']}",
+                )
+
+            try:
+                resultado_pac = self._importar_comprobante_ws(
+                    data,
+                    relacion_uuid=factura.uuid_relacionado,
+                    factura_db=factura,
+                )
+                factura.uuid = resultado_pac.uuid
+                factura.status_sat = "TIMBRADA"
+                factura.pdf_url = f"/api/sat/invoice/{factura.uuid}/pdf"
+                factura.xml_url = f"/api/sat/invoice/{factura.uuid}/xml"
+                viaje.uuid_fiscal = factura.uuid
+                viaje.estatus = "facturado"
+                self.db.commit()
+                return factura
+            except Exception as e:
+                if is_pac_timeout_error(e):
+                    self._marcar_timbrado_pendiente(
+                        factura, e, data, factura.uuid_relacionado
+                    )
+                    raise HTTPException(
+                        status_code=202,
+                        detail="Timeout del PAC. La factura quedó en PENDIENTE_TIMBRADO.",
+                    )
+
+                factura.status_sat = "ERROR_SAT"
+                factura.detalle_sat = str(e)
+                self.db.commit()
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Fallo el timbrado de Carta Porte: {str(e)}",
+                )
+                
+                
+                
     def generar_carta_porte_nominal(
         self, invoice_data: ReceivableInvoiceCreate
     ) -> ReceivableInvoice:
@@ -1637,7 +1946,9 @@ class BillingService:
         self.db.refresh(nueva_factura)
 
         try:
-            resultado_pac = self._importar_comprobante_ws(data, relacion_uuid=None)
+            resultado_pac = self._importar_comprobante_ws(
+                data, relacion_uuid=None, factura_db=nueva_factura
+            )
             uuid_generado = getattr(resultado_pac, "uuid", None)
 
             serie_real = getattr(resultado_pac, "serie", None)
@@ -1783,7 +2094,7 @@ class BillingService:
 
         try:
             resultado_pac = self._importar_comprobante_ws(
-                data, relacion_uuid=uuid_frontend
+                data, relacion_uuid=uuid_frontend, factura_db=factura
             )
             uuid_generado = getattr(resultado_pac, "uuid", None)
 
@@ -1821,378 +2132,6 @@ class BillingService:
                 status_code=500, detail=f"Fallo el timbrado ante el PAC. {str(e)}"
             )
 
-
-    def _armar_xml_libre_sin_sello(self, d: dict, relacion_uuid: str = None) -> str:
-        relacion_xml = ""
-        if relacion_uuid:
-            relacion_xml = f'\n    <cfdi:CfdiRelacionados TipoRelacion="{d.get("tipo_relacion", "04")}">\n        <cfdi:CfdiRelacionado UUID="{str(relacion_uuid).strip()}" />\n    </cfdi:CfdiRelacionados>'
-
-        # 🛠️ FIX CFDI40119 BLINDADO: Redondear a 2 decimales y forzar el Total matemático exacto
-        subtotal_float = round(float(d["subtotal"]), 2)
-        iva_float = round(float(d["iva"]), 2)
-        ret_float = round(float(d["retenciones"]), 2)
-        
-        total_calculado = round(subtotal_float + iva_float - ret_float, 2)
-        d["total"] = f"{total_calculado:.2f}"
-
-        # 1. Armar nodos de impuestos a nivel CONCEPTO iterando el arreglo
-        conceptos_xml = ""
-        for c in d.get("conceptos", []):
-            imp_c = float(c.get("importe", 0))
-            iva_c = imp_c * 0.16 if iva_float > 0 else 0
-            ret_c = imp_c * 0.04 if ret_float > 0 else 0
-
-            traslados_xml = f'<cfdi:Traslados><cfdi:Traslado Base="{imp_c:.2f}" Impuesto="002" TipoFactor="Tasa" TasaOCuota="0.160000" Importe="{iva_c:.2f}" /></cfdi:Traslados>' if iva_c > 0 else ""
-            retenciones_xml = f'<cfdi:Retenciones><cfdi:Retencion Base="{imp_c:.2f}" Impuesto="002" TipoFactor="Tasa" TasaOCuota="0.040000" Importe="{ret_c:.2f}" /></cfdi:Retenciones>' if ret_c > 0 else ""
-
-            impuestos_xml = ""
-            if traslados_xml or retenciones_xml:
-                impuestos_xml = f"<cfdi:Impuestos>\n                {traslados_xml}\n                {retenciones_xml}\n            </cfdi:Impuestos>"
-
-            obj_imp = "02" if impuestos_xml else "01"
-            
-            # Tolerancia a diferentes formatos
-            clave = html.escape(str(c.get("clave_prod_serv", c.get("claveProdServ", c.get("clave", "84111506")))))
-            unidad = html.escape(str(c.get("clave_unidad", c.get("claveUnidad", c.get("unidad", "E48")))))
-            desc = html.escape(str(c.get("descripcion", "Servicio")).replace(" | ", " - ").replace("|", "-"))
-            cant = float(c.get("cantidad", 1))
-            pu = float(c.get("precio_unitario", c.get("precioUnitario", c.get("precio", imp_c))))
-
-            conceptos_xml += f"""
-        <cfdi:Concepto ClaveProdServ="{clave}" NoIdentificacion="001" Cantidad="{cant:.2f}" ClaveUnidad="{unidad}" Unidad="SRV" Descripcion="{desc}" ValorUnitario="{pu:.2f}" Importe="{imp_c:.2f}" ObjetoImp="{obj_imp}">
-            {impuestos_xml}
-        </cfdi:Concepto>"""
-
-        # 2. Armar nodos de impuestos a nivel GLOBAL (Totales)
-        global_traslados = f'<cfdi:Traslados><cfdi:Traslado Base="{subtotal_float:.2f}" Impuesto="002" TipoFactor="Tasa" TasaOCuota="0.160000" Importe="{iva_float:.2f}" /></cfdi:Traslados>' if iva_float > 0 else ""
-        global_retenciones = f'<cfdi:Retenciones><cfdi:Retencion Impuesto="002" Importe="{ret_float:.2f}" /></cfdi:Retenciones>' if ret_float > 0 else ""
-
-        global_impuestos = ""
-        if global_traslados or global_retenciones:
-            attr_ret = f' TotalImpuestosRetenidos="{ret_float:.2f}"' if ret_float > 0 else ""
-            attr_tras = f' TotalImpuestosTrasladados="{iva_float:.2f}"' if iva_float > 0 else ""
-            global_impuestos = f"<cfdi:Impuestos{attr_ret}{attr_tras}>\n        {global_retenciones}\n        {global_traslados}\n    </cfdi:Impuestos>"
-
-        return f"""<?xml version="1.0" encoding="UTF-8"?>
-<cfdi:Comprobante xmlns:cfdi="http://www.sat.gob.mx/cfd/4" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.sat.gob.mx/cfd/4 http://www.sat.gob.mx/sitio_internet/cfd/4/cfdv40.xsd" Version="4.0" Fecha="{d['fecha']}" Serie="{d['serie']}" Folio="{d['folio']}" FormaPago="{d.get('forma_pago', '99')}" CondicionesDePago="{d.get('condiciones_pago', 'CONTADO')}" SubTotal="{d['subtotal']}" Moneda="{d.get('moneda', 'MXN')}" TipoCambio="{d.get('tc', '1')}" Total="{d['total']}" TipoDeComprobante="I" Exportacion="01" MetodoPago="{d.get('metodo_pago', 'PPD')}" LugarExpedicion="{self.emisor_cp}">{relacion_xml}
-    <cfdi:Emisor Rfc="{xml_clean(self.emisor_rfc)}" Nombre="{xml_clean(self.emisor_nombre)}" RegimenFiscal="{self.emisor_regimen}" />
-    <cfdi:Receptor Rfc="{xml_clean(d['rfc_cliente'])}" Nombre="{xml_clean(d['nombre_cliente'])}" DomicilioFiscalReceptor="{d['cp_cliente']}" RegimenFiscalReceptor="{d['regimen_cliente']}" UsoCFDI="{d['uso_cfdi']}" />
-    <cfdi:Conceptos>{conceptos_xml}
-    </cfdi:Conceptos>
-    {global_impuestos}
-</cfdi:Comprobante>""".strip()
-
-    def timbrar_factura_existente(self, invoice_id: int) -> ReceivableInvoice:
-        """
-        Intenta timbrar una factura que ya fue creada en la BD pero que se quedó
-        en ERROR_SAT, PENDIENTE_TIMBRADO o como borrador.
-        """
-        from app.modules.logistics.schemas import SatCfdiPayload
-        from fastapi import HTTPException
-
-        # 1. Buscar la factura en la BD
-        factura = (
-            self.db.query(ReceivableInvoice)
-            .filter(ReceivableInvoice.id == invoice_id)
-            .first()
-        )
-        if not factura:
-            raise HTTPException(
-                status_code=404, detail="Factura no encontrada en la base de datos."
-            )
-
-        # 2. Validar que sea elegible para timbrarse
-        if factura.status_sat == "TIMBRADA" and factura.uuid:
-            raise HTTPException(
-                status_code=400,
-                detail=f"La factura {factura.folio_interno} ya se encuentra timbrada.",
-            )
-        if factura.record_status == "E" or factura.estatus == "cancelado":
-            raise HTTPException(
-                status_code=400,
-                detail="No puedes timbrar una factura eliminada o cancelada.",
-            )
-
-        factura.status_sat = "PROCESANDO"
-        self.db.commit()
-
-        # 3. Extraer folio y serie de la factura existente
-        serie_parts = str(factura.folio_interno).split("-")
-        serie_forzada = serie_parts[0] if len(serie_parts) > 1 else "F"
-        folio_forzado = (
-            serie_parts[1] if len(serie_parts) > 1 else factura.folio_interno
-        )
-
-        # CASO A: Es una FACTURA LIBRE (No está ligada a un viaje)
-        if not factura.viaje_id:
-            cliente = factura.client
-            
-            # Buscamos la clave guardada en la factura, si no existe usamos el default 84111506
-            clave_sat = getattr(factura, "sat_clave_servicio", getattr(factura, "clave_prod_serv", "84111506")) or "84111506"
-
-            # 🛠️ FIX CFDI40119: Recalcular el total redondeando a 2 decimales cada concepto primero
-            sub_r = round(float(factura.subtotal), 2)
-            iva_r = round(float(factura.iva), 2)
-            ret_r = round(float(factura.retenciones), 2)
-            total_r = sub_r + iva_r - ret_r
-
-            data = {
-                "serie": serie_forzada,
-                "folio": folio_forzado,
-                "folio_interno": factura.folio_interno,
-                "fecha": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
-                "subtotal": f"{sub_r:.2f}",
-                "iva": f"{iva_r:.2f}",
-                "retenciones": f"{ret_r:.2f}",
-                "total": f"{total_r:.2f}",
-                "forma_pago": factura.forma_pago
-                or getattr(cliente, "forma_pago", "99")
-                or "99",
-                "metodo_pago": factura.metodo_pago
-                or getattr(cliente, "metodo_pago", "PPD")
-                or "PPD",
-                "moneda": str(factura.moneda).split(".")[-1] if factura.moneda else "MXN",
-                "condiciones_pago": (
-                    f"EN {cliente.dias_credito or 0} DIAS"
-                    if getattr(cliente, "dias_credito", 0) > 0
-                    else "CONTADO"
-                ),
-                "descripcion_concepto": factura.concepto,
-                "clave_prod_serv": clave_sat,
-                "conceptos": [
-                    {
-                        "clave": clave_sat,
-                        "descripcion": factura.concepto or "SERVICIOS",
-                        "cantidad": "1.00",
-                        "unidad": "E48",
-                        "precio": f"{sub_r:.2f}",
-                        "importe": f"{sub_r:.2f}",
-                    }
-                ],
-                "rfc_cliente": (cliente.rfc or "XAXX010101000").strip().upper(),
-                "nombre_cliente": cliente.razon_social or "PUBLICO EN GENERAL",
-                "cp_cliente": cliente.codigo_postal_fiscal or self.emisor_cp,
-                "regimen_cliente": cliente.regimen_fiscal or "601",
-                "uso_cfdi": cliente.uso_cfdi or "G03",
-            }
-            try:
-                resultado_pac = self._importar_factura_libre_ws(
-                    data, relacion_uuid=factura.uuid_relacionado
-                )
-                factura.uuid = resultado_pac.uuid
-                factura.status_sat = "TIMBRADA"
-                factura.pdf_url = f"/api/sat/invoice/{factura.uuid}/pdf"
-                factura.xml_url = f"/api/sat/invoice/{factura.uuid}/xml"
-                self.db.commit()
-                return factura
-            except Exception as e:
-                if is_pac_timeout_error(e):
-                    self._marcar_timbrado_pendiente(
-                        factura, e, data, factura.uuid_relacionado
-                    )
-                    raise HTTPException(
-                        status_code=202,
-                        detail="Timeout del PAC. La factura quedó en PENDIENTE_TIMBRADO.",
-                    )
-
-                factura.status_sat = "ERROR_SAT"
-                factura.detalle_sat = str(e)
-                self.db.commit()
-                raise HTTPException(
-                    status_code=500, detail=f"Fallo el timbrado libre: {str(e)}"
-                )
-
-        # CASO B: Es una CARTA PORTE (Nominal, One Shot o Relacionada)
-        else:
-            viaje, cliente, unidad, operador, r1, r2 = self._obtener_datos_completos(
-                factura.viaje_id, buscar_tramo_carretera=True
-            )
-
-            raw_data = self._build_dict_from_models(
-                viaje,
-                cliente,
-                unidad,
-                operador,
-                r1,
-                r2,
-                is_nominal=factura.is_nominal,
-                ocultar_montos=False,
-                serie_forzada=serie_forzada,
-                folio_forzado=folio_forzado,
-            )
-
-            try:
-                validador = SatCfdiPayload(**raw_data)
-                data = {**raw_data, **validador.model_dump()}
-                # 🛡️ FIX AMPERSAND (&)
-                if raw_data.get("rfc_cliente"):
-                    data["rfc_cliente"] = raw_data["rfc_cliente"]
-                if raw_data.get("nombre_cliente"):
-                    data["nombre_cliente"] = raw_data["nombre_cliente"]
-            except ValidationError as e:
-                factura.status_sat = "ERROR_SAT"
-                self.db.commit()
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Error validando Carta Porte: {e.errors()[0]['msg']}",
-                )
-
-            try:
-                resultado_pac = self._importar_comprobante_ws(
-                    data, relacion_uuid=factura.uuid_relacionado
-                )
-                factura.uuid = resultado_pac.uuid
-                factura.status_sat = "TIMBRADA"
-                factura.pdf_url = f"/api/sat/invoice/{factura.uuid}/pdf"
-                factura.xml_url = f"/api/sat/invoice/{factura.uuid}/xml"
-                viaje.uuid_fiscal = factura.uuid
-                viaje.estatus = "facturado"
-                self.db.commit()
-                return factura
-            except Exception as e:
-                if is_pac_timeout_error(e):
-                    self._marcar_timbrado_pendiente(
-                        factura, e, data, factura.uuid_relacionado
-                    )
-                    raise HTTPException(
-                        status_code=202,
-                        detail="Timeout del PAC. La factura quedó en PENDIENTE_TIMBRADO.",
-                    )
-
-                factura.status_sat = "ERROR_SAT"
-                factura.detalle_sat = str(e)
-                self.db.commit()
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"Fallo el timbrado de Carta Porte: {str(e)}",
-                )
-
-    def _importar_factura_libre_ws(self, data: dict, relacion_uuid: str = None):
-        logger.info("Generando XML Factura Libre y enviando al PAC...")
-
-        # Sincronización de CP Genérico
-        rfc_final_xml = str(data.get("rfc_cliente", "")).strip().upper()
-        if rfc_final_xml in ["XAXX010101000", "XEXX010101000"]:
-            data["cp_cliente"] = str(self.emisor_cp).strip()
-            data["regimen_cliente"] = "616"
-            data["uso_cfdi"] = "S01"
-
-        xml_base = self._armar_xml_libre_sin_sello(data, relacion_uuid)
-
-        with open(self.path_cer, "rb") as f:
-            cer_data = f.read()
-            cert = x509.load_der_x509_certificate(cer_data, default_backend())
-            cert_b64 = base64.b64encode(cer_data).decode("utf-8").replace("\n", "")
-            sn_hex = format(cert.serial_number, "x")
-            no_certificado = "".join([sn_hex[i] for i in range(1, len(sn_hex), 2)])
-            data["cert_emisor"] = no_certificado
-
-        xml_con_cert = xml_base.replace(
-            "<cfdi:Comprobante",
-            f'<cfdi:Comprobante NoCertificado="{no_certificado}" Certificado="{cert_b64}"',
-        )
-        sello_b64, cadena_original = self._generar_sello_xslt(
-            xml_con_cert.encode("utf-8")
-        )
-        xml_sellado = xml_con_cert.replace(
-            "<cfdi:Comprobante", f'<cfdi:Comprobante Sello="{sello_b64}"'
-        )
-
-        try:
-            client_zeep = create_pac_client(self.wsdl_timbrado, self.history)
-
-            # --- INICIO DE LOGS AÑADIDOS ---
-            logger.debug("======================================================")
-            logger.debug("⬆️ [SAT/PAC] ENVIANDO PETICIÓN TIMBRADO FACTURA LIBRE ⬆️")
-            logger.debug(f"XML Sellado (Payload): \n{xml_sellado}")
-            logger.debug("======================================================")
-
-            result = client_zeep.service.timbrar(
-                self.pac_user, self.pac_pass, xml_sellado.encode("utf-8"), False
-            )
-
-            logger.debug("======================================================")
-            logger.debug("⬇️ [SAT/PAC] RESPUESTA RECIBIDA FACTURA LIBRE ⬇️")
-            logger.debug(
-                f"Status General PAC: {getattr(result, 'status', 'N/A')} | Mensaje: {getattr(result, 'mensaje', 'N/A')}"
-            )
-
-            if self.history.last_received:
-                raw_response = etree.tostring(
-                    self.history.last_received["envelope"], pretty_print=True
-                ).decode()
-                logger.debug(f"SOAP Response RAW: \n{raw_response}")
-            logger.debug("======================================================")
-            # --- FIN DE LOGS AÑADIDOS ---
-
-            if int(getattr(result, "status", 0)) != 200:
-                raise ValueError(f"Error PAC: {result.mensaje}")
-
-            res_sat = result.resultados[0]
-            if int(getattr(res_sat, "status", 0)) != 200:
-                raise ValueError(f"Error SAT: {res_sat.mensaje}")
-
-            uuid_timbrado = res_sat.uuid
-            raw_cfdi = res_sat.cfdiTimbrado
-            cfdi_bytes = (
-                raw_cfdi.encode("utf-8") if isinstance(raw_cfdi, str) else raw_cfdi
-            )
-
-            self._guardar_xml_disco(cfdi_bytes, uuid_timbrado)
-
-            root = etree.fromstring(cfdi_bytes)
-            ns = {
-                "cfdi": "http://www.sat.gob.mx/cfd/4",
-                "tfd": "http://www.sat.gob.mx/TimbreFiscalDigital",
-            }
-            tfd_node = root.xpath("//tfd:TimbreFiscalDigital", namespaces=ns)[0]
-            s_sat = tfd_node.get("SelloSAT", "0000")
-            c_sat = tfd_node.get("NoCertificadoSAT", "0000")
-            s_emi = root.xpath("//cfdi:Comprobante/@Sello", namespaces=ns)[0]
-            data["fecha_sat_con_hora"] = tfd_node.get("FechaTimbrado")
-            cadena_original_tfd = f"||{tfd_node.get('Version', '1.1')}|{uuid_timbrado}|{tfd_node.get('FechaTimbrado')}|{tfd_node.get('RfcProvCertif')}|{tfd_node.get('SelloCFD')}|{c_sat}||"
-
-            total_float = _clean_float(data.get("total", 0))
-            importe_letra = formatear_importe_letra(total_float, data.get("moneda", "MXN"))
-
-            qr_string = f"https://verificacfdi.facturaelectronica.sat.gob.mx/default.aspx?id={uuid_timbrado}&re={self.emisor_rfc}&rr={data.get('rfc_cliente', '')}&tt={total_float:.2f}&fe={s_emi[-8:]}"
-            qr = qrcode.QRCode(version=1, box_size=10, border=2)
-            qr.add_data(qr_string)
-            qr.make(fit=True)
-            buffer = BytesIO()
-            qr.make_image(fill_color="black", back_color="white").save(
-                buffer, format="PNG"
-            )
-
-            self._generar_pdf_con_diseno(
-                data,
-                uuid_timbrado,
-                buffer.getvalue(),
-                s_sat,
-                s_emi,
-                c_sat,
-                cadena_original_tfd,
-                importe_letra,
-            )
-
-            class PACResult:
-                pass
-
-            ret = PACResult()
-            ret.uuid = uuid_timbrado
-            try:
-                ret.serie = root.get("Serie")
-                ret.folio = root.get("Folio")
-            except Exception:
-                ret.serie = None
-                ret.folio = None
-
-            return ret
-
-        except Exception as e:
-            logger.error(f"Error comunicacion PAC Factura Libre: {e}")
-            raise e
-
     def generar_factura_libre(self, invoice_data: dict) -> ReceivableInvoice:
         """
         Genera y timbra un CFDI 4.0 de Ingreso (Factura Libre / Independiente).
@@ -2208,8 +2147,6 @@ class BillingService:
         if not cliente:
             raise HTTPException(status_code=404, detail="Cliente no encontrado.")
 
-        # Tomar el concepto EXACTAMENTE como lo escribió el operador en pantalla
-        # Si mandaron varios conceptos, tomamos el primero (o lo ideal es iterar si mandaron más)
         conceptos_array = invoice_data.get("conceptos", [])
         if conceptos_array and len(conceptos_array) > 0:
             concepto_texto = conceptos_array[0].get("descripcion", "SERVICIOS")
@@ -2257,7 +2194,6 @@ class BillingService:
         iva = float(invoice_data.get("iva", 0) or 0)
         retenciones = float(invoice_data.get("retenciones", 0) or 0)
         total = subtotal + iva - retenciones
-        # Asegurarnos de usar los conceptos que vienen de React
         conceptos_payload = invoice_data.get("conceptos", [])
         if not conceptos_payload:
             conceptos_payload = [{
@@ -2269,13 +2205,11 @@ class BillingService:
                 "importe": f"{subtotal:.2f}",
             }]
 
-        # Limpieza de Moneda para CFDI
         raw_moneda = invoice_data.get("moneda") or getattr(cliente, "moneda", "MXN") or "MXN"
         moneda_limpia = (
             raw_moneda.value if hasattr(raw_moneda, "value") else str(raw_moneda).split(".")[-1]
         ).strip().upper()
 
-        # Validación de Tipo de Cambio (SAT CFDI 4.0)
         raw_tc = invoice_data.get("tipo_cambio") or invoice_data.get("tc")
         if moneda_limpia == "MXN":
             tc_final = "1"
@@ -2291,7 +2225,6 @@ class BillingService:
                 )
             tc_final = f"{tc_num:.4f}".rstrip("0").rstrip(".")
 
-        # DICCIONARIO CRUZO PARA EL XML Y EL PDF
         data = {
             "serie": serie,
             "folio": str(folio_num),
@@ -2317,8 +2250,7 @@ class BillingService:
             "uso_cfdi": uso_cfdi,
             "tipo_relacion": invoice_data.get("tipo_relacion", "04")
         }
-        
-        
+
         dias_credito = cliente.dias_credito or 0
         from datetime import date, timedelta
         from decimal import Decimal
@@ -2352,7 +2284,7 @@ class BillingService:
 
         try:
             resultado_pac = self._importar_factura_libre_ws(
-                data, relacion_uuid=uuid_relacionado
+                data, relacion_uuid=uuid_relacionado, factura_db=factura
             )
 
             if getattr(resultado_pac, "serie", None) and getattr(
@@ -2383,7 +2315,6 @@ class BillingService:
                 status_code=500, detail=f"Fallo el timbrado ante el PAC: {str(e)}"
             )
 
-    
     def generar_factura_final_relacionada(
         self, invoice_data: ReceivableInvoiceCreate
     ) -> ReceivableInvoice:
@@ -2504,7 +2435,7 @@ class BillingService:
 
         try:
             resultado_pac = self._importar_comprobante_ws(
-                data, relacion_uuid=uuid_relacionado_real
+                data, relacion_uuid=uuid_relacionado_real, factura_db=factura
             )
             uuid_generado = getattr(resultado_pac, "uuid", None)
 
@@ -2539,8 +2470,156 @@ class BillingService:
             raise HTTPException(
                 status_code=500, detail=f"Error timbrando factura final en BD: {str(e)}"
             )
-           
-            
+
+    def _importar_factura_libre_ws(
+        self,
+        data: dict,
+        relacion_uuid: str = None,
+        factura_db: Optional[ReceivableInvoice] = None,
+    ):
+        logger.info("Generando XML Factura Libre y enviando al PAC...")
+
+        # Sincronización de CP Genérico
+        rfc_final_xml = str(data.get("rfc_cliente", "")).strip().upper()
+        if rfc_final_xml in ["XAXX010101000", "XEXX010101000"]:
+            data["cp_cliente"] = str(self.emisor_cp).strip()
+            data["regimen_cliente"] = "616"
+            data["uso_cfdi"] = "S01"
+
+        xml_base = self._armar_xml_libre_sin_sello(data, relacion_uuid)
+
+        with open(self.path_cer, "rb") as f:
+            cer_data = f.read()
+            cert = x509.load_der_x509_certificate(cer_data, default_backend())
+            cert_b64 = base64.b64encode(cer_data).decode("utf-8").replace("\n", "")
+            sn_hex = format(cert.serial_number, "x")
+            no_certificado = "".join([sn_hex[i] for i in range(1, len(sn_hex), 2)])
+            data["cert_emisor"] = no_certificado
+
+        xml_con_cert = xml_base.replace(
+            "<cfdi:Comprobante",
+            f'<cfdi:Comprobante NoCertificado="{no_certificado}" Certificado="{cert_b64}"',
+        )
+        sello_b64, cadena_original = self._generar_sello_xslt(
+            xml_con_cert.encode("utf-8")
+        )
+        xml_sellado = xml_con_cert.replace(
+            "<cfdi:Comprobante", f'<cfdi:Comprobante Sello="{sello_b64}"'
+        )
+
+        try:
+            client_zeep = create_pac_client(self.wsdl_timbrado, self.history)
+
+            # --- INICIO DE LOGS AÑADIDOS ---
+            logger.debug("======================================================")
+            logger.debug("⬆️ [SAT/PAC] ENVIANDO PETICIÓN TIMBRADO FACTURA LIBRE ⬆️")
+            logger.debug(f"XML Sellado (Payload): \n{xml_sellado}")
+            logger.debug("======================================================")
+
+            result = client_zeep.service.timbrar(
+                self.pac_user, self.pac_pass, xml_sellado.encode("utf-8"), False
+            )
+
+            logger.debug("======================================================")
+            logger.debug("⬇️ [SAT/PAC] RESPUESTA RECIBIDA FACTURA LIBRE ⬇️")
+            logger.debug(
+                f"Status General PAC: {getattr(result, 'status', 'N/A')} | Mensaje: {getattr(result, 'mensaje', 'N/A')}"
+            )
+
+            if self.history.last_received:
+                raw_response = etree.tostring(
+                    self.history.last_received["envelope"], pretty_print=True
+                ).decode()
+                logger.debug(f"SOAP Response RAW: \n{raw_response}")
+            logger.debug("======================================================")
+            # --- FIN DE LOGS AÑADIDOS ---
+
+            if int(getattr(result, "status", 0)) != 200:
+                raise ValueError(f"Error PAC: {result.mensaje}")
+
+            res_sat = result.resultados[0]
+            if int(getattr(res_sat, "status", 0)) != 200:
+                raise ValueError(f"Error SAT: {res_sat.mensaje}")
+
+            uuid_timbrado = res_sat.uuid
+            raw_cfdi = res_sat.cfdiTimbrado
+            cfdi_bytes = (
+                raw_cfdi.encode("utf-8") if isinstance(raw_cfdi, str) else raw_cfdi
+            )
+
+            self._guardar_xml_disco(cfdi_bytes, uuid_timbrado)
+            root = etree.fromstring(cfdi_bytes)
+
+            if factura_db is not None:
+                s_real = root.get("Serie")
+                f_real = root.get("Folio")
+                if s_real and f_real:
+                    factura_db.folio_interno = f"{s_real}-{f_real}"
+                factura_db.uuid = uuid_timbrado
+                factura_db.status_sat = "TIMBRADA"
+                factura_db.pdf_url = f"/api/sat/invoice/{uuid_timbrado}/pdf"
+                factura_db.xml_url = f"/api/sat/invoice/{uuid_timbrado}/xml"
+                self.db.commit()
+
+            try:
+                ns = {
+                    "cfdi": "http://www.sat.gob.mx/cfd/4",
+                    "tfd": "http://www.sat.gob.mx/TimbreFiscalDigital",
+                }
+                tfd_node = root.xpath("//tfd:TimbreFiscalDigital", namespaces=ns)[0]
+                s_sat = tfd_node.get("SelloSAT", "0000")
+                c_sat = tfd_node.get("NoCertificadoSAT", "0000")
+                s_emi = root.xpath("//cfdi:Comprobante/@Sello", namespaces=ns)[0]
+                data["fecha_sat_con_hora"] = tfd_node.get("FechaTimbrado")
+                cadena_original_tfd = f"||{tfd_node.get('Version', '1.1')}|{uuid_timbrado}|{tfd_node.get('FechaTimbrado')}|{tfd_node.get('RfcProvCertif')}|{tfd_node.get('SelloCFD')}|{c_sat}||"
+
+                total_float = _clean_float(data.get("total", 0))
+                importe_letra = formatear_importe_letra(
+                    total_float, data.get("moneda", "MXN")
+                )
+
+                qr_string = f"https://verificacfdi.facturaelectronica.sat.gob.mx/default.aspx?id={uuid_timbrado}&re={self.emisor_rfc}&rr={data.get('rfc_cliente', '')}&tt={total_float:.2f}&fe={s_emi[-8:]}"
+                qr = qrcode.QRCode(version=1, box_size=10, border=2)
+                qr.add_data(qr_string)
+                qr.make(fit=True)
+                buffer = BytesIO()
+                qr.make_image(fill_color="black", back_color="white").save(
+                    buffer, format="PNG"
+                )
+
+                self._generar_pdf_con_diseno(
+                    data,
+                    uuid_timbrado,
+                    buffer.getvalue(),
+                    s_sat,
+                    s_emi,
+                    c_sat,
+                    cadena_original_tfd,
+                    importe_letra,
+                )
+            except Exception as pdf_err:
+                logger.error(f"Error generando PDF Factura Libre: {pdf_err}")
+
+            class PACResult:
+                pass
+
+            ret = PACResult()
+            ret.uuid = uuid_timbrado
+            try:
+                ret.serie = root.get("Serie")
+                ret.folio = root.get("Folio")
+            except Exception:
+                ret.serie = None
+                ret.folio = None
+
+            return ret
+
+        except Exception as e:
+            logger.error(f"Error comunicacion PAC Factura Libre: {e}")
+            raise e
+    
+   
+
     def _resolver_motivo_cancelacion(
         self,
         factura: ReceivableInvoice,
@@ -3210,3 +3289,253 @@ class BillingService:
                 f"Error al consultar el estatus directo en el SAT para {uuid}: {e}"
             )
             return {"estado": "Desconocido", "error": str(e)}
+
+
+    def conciliar_factura_con_xml_pac(self, invoice_id: int, cfdi_bytes: bytes) -> dict:
+        """
+        Concilia una factura PROVISIONAL / PROCESANDO / PENDIENTE_TIMBRADO / ERROR_SAT
+        a partir del XML oficial timbrado por el PAC, guardando el XML, actualizando BD/viaje
+        y generando su PDF corporativo.
+        """
+        factura = (
+            self.db.query(ReceivableInvoice)
+            .filter(ReceivableInvoice.id == invoice_id)
+            .first()
+        )
+        if not factura:
+            raise HTTPException(status_code=404, detail="Factura no encontrada.")
+
+        try:
+            parser = etree.XMLParser(
+                load_dtd=False, no_network=True, resolve_entities=False
+            )
+            root = etree.fromstring(cfdi_bytes, parser=parser)
+        except Exception:
+            raise HTTPException(
+                status_code=400, detail="El archivo subido no es un XML CFDI válido."
+            )
+
+        ns = {
+            "cfdi": "http://www.sat.gob.mx/cfd/4",
+            "tfd": "http://www.sat.gob.mx/TimbreFiscalDigital",
+        }
+        tfd_nodes = root.xpath("//tfd:TimbreFiscalDigital", namespaces=ns)
+        if not tfd_nodes or not tfd_nodes[0].get("UUID"):
+            raise HTTPException(
+                status_code=400,
+                detail="El XML no contiene el nodo TimbreFiscalDigital (UUID) del SAT.",
+            )
+
+        uuid_xml = tfd_nodes[0].get("UUID").strip().upper()
+
+        emisor_nodes = root.xpath("//cfdi:Emisor/@Rfc", namespaces=ns)
+        emisor_xml = (emisor_nodes[0] if emisor_nodes else "").strip().upper()
+        if emisor_xml != self.emisor_rfc.strip().upper():
+            raise HTTPException(
+                status_code=400,
+                detail=f"El RFC Emisor del XML ({emisor_xml}) no coincide con el de la empresa ({self.emisor_rfc}).",
+            )
+
+        serie_xml = (root.get("Serie") or "").strip()
+        folio_xml = (root.get("Folio") or "").strip()
+        folio_compuesto = (
+            f"{serie_xml}-{folio_xml}" if serie_xml and folio_xml else folio_xml
+        )
+
+        folio_actual = (factura.folio_interno or "").strip()
+        es_folio_temporal = (
+            not folio_actual
+            or folio_actual.startswith("PROVISIONAL")
+            or folio_actual.startswith("CXC-TRP-")
+        )
+        if not es_folio_temporal and folio_compuesto and folio_actual != folio_compuesto:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"El XML pertenece al folio {folio_compuesto}, pero seleccionaste "
+                    f"la factura {folio_actual}. Verifica que sea el archivo correcto."
+                ),
+            )
+
+        receptor_nodes = root.xpath("//cfdi:Receptor/@Rfc", namespaces=ns)
+        receptor_xml = (receptor_nodes[0] if receptor_nodes else "").strip().upper()
+        rfc_cliente_bd = (
+            (factura.client.rfc or "").strip().upper() if factura.client else ""
+        )
+        if (
+            rfc_cliente_bd
+            and receptor_xml
+            and receptor_xml not in ["XAXX010101000", "XEXX010101000"]
+            and rfc_cliente_bd != receptor_xml
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"El RFC Receptor del XML ({receptor_xml}) no coincide con el cliente "
+                    f"de la factura ({rfc_cliente_bd})."
+                ),
+            )
+
+        duplicado = (
+            self.db.query(ReceivableInvoice)
+            .filter(
+                ReceivableInvoice.id != factura.id,
+                ReceivableInvoice.uuid == uuid_xml,
+                ReceivableInvoice.record_status != "E",
+            )
+            .first()
+        )
+        if duplicado:
+            raise HTTPException(
+                status_code=409,
+                detail=f"El UUID {uuid_xml} ya está registrado en la factura {duplicado.folio_interno or duplicado.id}.",
+            )
+
+        if es_folio_temporal and folio_compuesto:
+            dup_folio = (
+                self.db.query(ReceivableInvoice)
+                .filter(
+                    ReceivableInvoice.id != factura.id,
+                    ReceivableInvoice.folio_interno == folio_compuesto,
+                )
+                .first()
+            )
+            if not dup_folio:
+                factura.folio_interno = folio_compuesto
+
+        rel_nodes = root.xpath(
+            "//cfdi:CfdiRelacionados/cfdi:CfdiRelacionado/@UUID", namespaces=ns
+        )
+        if rel_nodes and not factura.uuid_relacionado:
+            factura.uuid_relacionado = rel_nodes[0].strip().upper()
+
+        self._guardar_xml_disco(cfdi_bytes, uuid_xml)
+
+        factura.uuid = uuid_xml
+        factura.status_sat = "TIMBRADA"
+        factura.detalle_sat = "CFDI conciliado exitosamente desde XML oficial del PAC."
+        factura.pdf_url = f"/api/sat/invoice/{uuid_xml}/pdf"
+        factura.xml_url = f"/api/sat/invoice/{uuid_xml}/xml"
+
+        if factura.trip and not factura.is_nominal:
+            factura_mas_reciente = (
+                self.db.query(ReceivableInvoice)
+                .filter(
+                    ReceivableInvoice.viaje_id == factura.viaje_id,
+                    ReceivableInvoice.id > factura.id,
+                    ReceivableInvoice.is_nominal == False,
+                    ReceivableInvoice.uuid.isnot(None),
+                    ReceivableInvoice.record_status != "E",
+                )
+                .first()
+            )
+            if not factura_mas_reciente:
+                factura.trip.uuid_fiscal = uuid_xml
+                factura.trip.estatus = "facturado"
+
+        self._upsert_invoice_document_history(
+            factura.id, "xml", uuid_xml, factura.xml_url
+        )
+        self._upsert_invoice_document_history(
+            factura.id, "pdf", uuid_xml, factura.pdf_url
+        )
+
+        pendientes_retry = (
+            self.db.query(SatRetryQueue)
+            .filter(
+                SatRetryQueue.invoice_id == factura.id,
+                SatRetryQueue.operation_type == "timbrado",
+                SatRetryQueue.status != "RESUELTO",
+            )
+            .all()
+        )
+        for item in pendientes_retry:
+            item.uuid = uuid_xml
+            item.status = "RESUELTO"
+            item.resolved_at = datetime.utcnow()
+            item.locked_at = None
+            item.next_attempt_at = None
+
+        self.db.commit()
+
+        pdf_generado = True
+        try:
+            self.regenerar_pdf_factura(factura.id)
+        except Exception as pdf_err:
+            pdf_generado = False
+            logger.error(
+                f"XML conciliado para {factura.folio_interno}, pero falló regenerar PDF: {pdf_err}"
+            )
+
+        return {
+            "status": "success",
+            "message": f"Factura {factura.folio_interno} conciliada exitosamente con UUID {uuid_xml}.",
+            "invoice_id": factura.id,
+            "folio_interno": factura.folio_interno,
+            "uuid": uuid_xml,
+            "pdf_url": factura.pdf_url,
+            "xml_url": factura.xml_url,
+            "pdf_generado": pdf_generado,
+        }
+
+    def auto_recuperar_factura_disco(self, invoice_id: int) -> dict:
+        """
+        Escanea storage/xml_timbrados buscando un XML timbrado que coincida con
+        la Serie y Folio de una factura PROVISIONAL y la concilia automáticamente.
+        """
+        factura = (
+            self.db.query(ReceivableInvoice)
+            .filter(ReceivableInvoice.id == invoice_id)
+            .first()
+        )
+        if not factura:
+            raise HTTPException(status_code=404, detail="Factura no encontrada.")
+
+        if factura.uuid:
+            self.regenerar_pdf_factura(factura.id)
+            return {
+                "status": "success",
+                "message": f"La factura {factura.folio_interno} ya tenía UUID ({factura.uuid}); se regeneró su PDF.",
+                "invoice_id": factura.id,
+                "folio_interno": factura.folio_interno,
+                "uuid": factura.uuid,
+                "pdf_url": factura.pdf_url,
+                "xml_url": factura.xml_url,
+            }
+
+        folio_actual = (factura.folio_interno or "").strip()
+        if "-" not in folio_actual:
+            raise HTTPException(
+                status_code=404,
+                detail="La factura no tiene un folio Serie-Número asignado para buscar en disco. Sube el XML descargado del PAC.",
+            )
+
+        serie_esp, folio_esp = folio_actual.split("-", 1)
+        needle_folio = f'Folio="{folio_esp}"'.encode("utf-8")
+        needle_serie = f'Serie="{serie_esp}"'.encode("utf-8")
+
+        archivos_xml = sorted(
+            self.storage_dir.glob("*.xml"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+
+        for xml_file in archivos_xml:
+            try:
+                raw_bytes = xml_file.read_bytes()
+                if needle_folio not in raw_bytes or needle_serie not in raw_bytes:
+                    continue
+                return self.conciliar_factura_con_xml_pac(invoice_id, raw_bytes)
+            except HTTPException:
+                continue
+            except Exception:
+                continue
+
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"No se encontró el XML de {folio_actual} en el disco del servidor. "
+                "Si aparece timbrado en el portal del PAC, súbelo con 'Subir XML del PAC'; "
+                "si confirmaste que no existe en el PAC, fuerza el retimbrado."
+            ),
+        )

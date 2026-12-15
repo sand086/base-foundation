@@ -21,6 +21,9 @@ import {
   FileSpreadsheet,
   Search,
   RefreshCw,
+  Upload,
+  ShieldCheck,
+  HardDrive,
 } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -131,9 +134,17 @@ export default function Receivables() {
   const [invoiceToCancel, setInvoiceToCancel] =
     useState<ReceivableInvoice | null>(null);
 
+  const [isReconcileModalOpen, setIsReconcileModalOpen] = useState(false);
+  const [invoiceToReconcile, setInvoiceToReconcile] = useState<any>(null);
+  const [reconcileXmlFile, setReconcileXmlFile] = useState<File | null>(null);
+  const [confirmNotInPac, setConfirmNotInPac] = useState(false);
+  const [isReconciling, setIsReconciling] = useState(false);
+  const [reconcileFeedback, setReconcileFeedback] = useState<string | null>(
+    null,
+  );
+
   const [selectedRows, setSelectedRows] = useState<ReceivableInvoice[]>([]);
 
-  // FORMATEO DE DATOS DE LA API
   // FORMATEO DE DATOS DE LA API
   const formattedInvoices = useMemo(() => {
     let dataArray = [];
@@ -521,6 +532,120 @@ export default function Receivables() {
     }
   };
 
+  const openReconcileModal = (row: any) => {
+    setInvoiceToReconcile(row);
+    setReconcileXmlFile(null);
+    setConfirmNotInPac(false);
+    setReconcileFeedback(null);
+    setIsReconcileModalOpen(true);
+  };
+
+  const handleAutoRecoverDisk = async () => {
+    if (!invoiceToReconcile?.id) return;
+    setIsReconciling(true);
+    setReconcileFeedback(null);
+    const toastId = toast.loading(
+      `Buscando XML de ${invoiceToReconcile.folio_interno || invoiceToReconcile.folio} en el servidor...`,
+    );
+    try {
+      const { data } = await axiosClient.post(
+        `/api/sat/invoice/${invoiceToReconcile.id}/auto-recover`,
+      );
+      toast.success(
+        data?.message || "Factura recuperada y conciliada automáticamente.",
+        { id: toastId },
+      );
+      if (data?.pdf_url) {
+        window.open(data.pdf_url, "_blank");
+      }
+      setIsReconcileModalOpen(false);
+      setInvoiceToReconcile(null);
+      if (refreshReceivables) await refreshReceivables();
+    } catch (error: any) {
+      const detail =
+        error.response?.data?.detail ||
+        "No se encontró el XML en el servidor. Sube el XML descargado del PAC.";
+      setReconcileFeedback(detail);
+      toast.error("No encontrado en disco", {
+        id: toastId,
+        description: detail,
+      });
+    } finally {
+      setIsReconciling(false);
+    }
+  };
+
+  const handleReconcileWithXml = async () => {
+    if (!invoiceToReconcile?.id || !reconcileXmlFile) {
+      toast.error("Selecciona primero el archivo .xml descargado del PAC.");
+      return;
+    }
+    setIsReconciling(true);
+    setReconcileFeedback(null);
+    const toastId = toast.loading("Validando XML oficial y generando PDF...");
+    try {
+      const formData = new FormData();
+      formData.append("xml_file", reconcileXmlFile);
+
+      const { data } = await axiosClient.post(
+        `/api/sat/invoice/${invoiceToReconcile.id}/reconcile-xml`,
+        formData,
+        { headers: { "Content-Type": "multipart/form-data" } },
+      );
+
+      toast.success(data?.message || "Factura conciliada exitosamente.", {
+        id: toastId,
+      });
+      if (data?.pdf_url) {
+        window.open(data.pdf_url, "_blank");
+      }
+      setIsReconcileModalOpen(false);
+      setInvoiceToReconcile(null);
+      setReconcileXmlFile(null);
+      if (refreshReceivables) await refreshReceivables();
+    } catch (error: any) {
+      const detail =
+        error.response?.data?.detail || "Error al validar o conciliar el XML.";
+      setReconcileFeedback(detail);
+      toast.error("No se pudo conciliar", { id: toastId, description: detail });
+    } finally {
+      setIsReconciling(false);
+    }
+  };
+
+  const handleForceRestamp = async () => {
+    if (!invoiceToReconcile?.id || !confirmNotInPac) return;
+    setIsReconciling(true);
+    setReconcileFeedback(null);
+    const toastId = toast.loading("Enviando timbrado al SAT...");
+    try {
+      const { data } = await axiosClient.post(
+        `/api/sat/stamp/invoice/${invoiceToReconcile.id}?forzar_retimbrado=true`,
+      );
+      toast.success(
+        data?.message || "Factura timbrada con éxito ante el SAT.",
+        {
+          id: toastId,
+        },
+      );
+      if (data?.data?.pdf_url) {
+        window.open(data.data.pdf_url, "_blank");
+      } else if (data?.data?.uuid) {
+        window.open(`/api/sat/invoice/${data.data.uuid}/pdf`, "_blank");
+      }
+      setIsReconcileModalOpen(false);
+      setInvoiceToReconcile(null);
+      if (refreshReceivables) await refreshReceivables();
+    } catch (error: any) {
+      const detail =
+        error.response?.data?.detail || "Error al retimbrar ante el SAT.";
+      setReconcileFeedback(detail);
+      toast.error("Error al timbrar", { id: toastId, description: detail });
+    } finally {
+      setIsReconciling(false);
+    }
+  };
+
   const formatMoney = (amount: number) => {
     return new Intl.NumberFormat("es-MX", {
       style: "currency",
@@ -562,7 +687,10 @@ export default function Receivables() {
 
               {isProvisional && (
                 <Badge className="bg-purple-100 text-purple-700 dark:bg-purple-500/20 dark:text-purple-300 text-[9px] uppercase tracking-widest border-none mt-0.5">
-                  PROVISIONAL
+                  {row.status_sat &&
+                  !["PROVISIONAL", "provisional"].includes(row.status_sat)
+                    ? `PROVISIONAL • ${row.status_sat.replace(/_/g, " ")}`
+                    : "PROVISIONAL"}
                 </Badge>
               )}
             </div>
@@ -816,28 +944,48 @@ export default function Receivables() {
                     </DropdownMenuLabel>
 
                     {isProvisional && canStamp && (
-                      <DropdownMenuItem
-                        onClick={async () => {
-                          if (
-                            window.confirm("¿Timbrar esta factura ante el SAT?")
-                          ) {
-                            const viajeId =
-                              (row as any).viaje_id || (row as any).trip_id;
-                            if (viajeId) {
-                              await stampInvoice(Number(viajeId));
-                            } else {
-                              if (!row.id)
-                                return toast.error("Error", {
-                                  description: "ID de factura no válido",
-                                });
-                              await stampFreeInvoice(Number(row.id));
+                      <>
+                        <DropdownMenuItem
+                          onClick={() => openReconcileModal(row)}
+                          className="gap-2 font-bold text-xs cursor-pointer text-purple-700 dark:text-purple-400 focus:bg-purple-50 dark:focus:bg-purple-900/30 rounded-md"
+                        >
+                          <ShieldCheck className="h-4 w-4" /> Conciliar /
+                          Recuperar SAT
+                        </DropdownMenuItem>
+
+                        <DropdownMenuItem
+                          onClick={async () => {
+                            if (
+                              ["PROCESANDO", "PENDIENTE_TIMBRADO"].includes(
+                                String(row.status_sat || "").toUpperCase(),
+                              )
+                            ) {
+                              openReconcileModal(row);
+                              return;
                             }
-                          }
-                        }}
-                        className="gap-2 font-bold text-xs cursor-pointer text-indigo-600 dark:text-indigo-400 focus:bg-indigo-50 dark:focus:bg-indigo-900/30 rounded-md"
-                      >
-                        <FileSignature className="h-4 w-4" /> Timbrar Factura
-                      </DropdownMenuItem>
+                            if (
+                              window.confirm(
+                                "¿Timbrar esta factura ante el SAT?",
+                              )
+                            ) {
+                              const viajeId =
+                                (row as any).viaje_id || (row as any).trip_id;
+                              if (viajeId) {
+                                await stampInvoice(Number(viajeId));
+                              } else {
+                                if (!row.id)
+                                  return toast.error("Error", {
+                                    description: "ID de factura no válido",
+                                  });
+                                await stampFreeInvoice(Number(row.id));
+                              }
+                            }
+                          }}
+                          className="gap-2 font-bold text-xs cursor-pointer text-indigo-600 dark:text-indigo-400 focus:bg-indigo-50 dark:focus:bg-indigo-900/30 rounded-md"
+                        >
+                          <FileSignature className="h-4 w-4" /> Timbrar Factura
+                        </DropdownMenuItem>
+                      </>
                     )}
 
                     {isStamped && !isInProcess && canCreate && canStamp && (
@@ -1141,7 +1289,9 @@ export default function Receivables() {
             rowKey="id"
             onCustomExport={handleExportToExcel}
             isRowSelectable={(row) =>
-              (row.saldo_pendiente || 0) > 0 && row.status_sat !== "PROVISIONAL"
+              (row.saldo_pendiente || 0) > 0 &&
+              !!row.uuid &&
+              row.status_sat !== "PROVISIONAL"
             }
             hideGlobalSearch={true}
             hideInternalFilters={true}
@@ -1413,6 +1563,188 @@ export default function Receivables() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+      <AlertDialog
+        open={isReconcileModalOpen}
+        onOpenChange={(open) => {
+          if (!isReconciling) {
+            setIsReconcileModalOpen(open);
+            if (!open) {
+              setInvoiceToReconcile(null);
+              setReconcileXmlFile(null);
+              setConfirmNotInPac(false);
+              setReconcileFeedback(null);
+            }
+          }
+        }}
+      >
+        <AlertDialogContent className="w-[95vw] sm:max-w-2xl flex-col max-h-[90vh] overflow-hidden p-0 border-none shadow-2xl animate-modal-show bg-white/95 dark:bg-brand-navy/95 backdrop-blur-xl rounded-2xl">
+          <AlertDialogHeader className="p-6 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-white/10 shrink-0">
+            <div className="flex items-center gap-4">
+              <div className="w-12 h-12 rounded-2xl bg-purple-100 dark:bg-purple-900/30 flex items-center justify-center shrink-0 border border-purple-200 dark:border-purple-500/20">
+                <ShieldCheck className="h-6 w-6 text-purple-600 dark:text-purple-400" />
+              </div>
+              <div className="flex flex-col text-left">
+                <AlertDialogTitle className="text-lg sm:text-xl font-black uppercase tracking-tight text-slate-900 dark:text-white leading-none">
+                  Conciliar / Recuperar CFDI Provisional
+                </AlertDialogTitle>
+                <p className="text-[10px] font-black uppercase tracking-[0.18em] text-slate-400 mt-1">
+                  Folio:{" "}
+                  <span className="text-purple-600 dark:text-purple-400 font-mono">
+                    {invoiceToReconcile?.folio_interno ||
+                      invoiceToReconcile?.folio}
+                  </span>{" "}
+                  • Estatus SAT:{" "}
+                  <span className="text-amber-600 dark:text-amber-400">
+                    {invoiceToReconcile?.status_sat || "PROVISIONAL"}
+                  </span>
+                </p>
+              </div>
+            </div>
+          </AlertDialogHeader>
+
+          <div className="flex-1 overflow-y-auto p-6 space-y-4 bg-slate-50/50 dark:bg-transparent">
+            <AlertDialogDescription asChild>
+              <div className="space-y-4 text-slate-600 dark:text-slate-300">
+                <p className="text-xs sm:text-sm font-medium">
+                  Esta factura no tiene UUID registrado localmente (cliente:{" "}
+                  <b className="text-slate-900 dark:text-white">
+                    {invoiceToReconcile?.cliente}
+                  </b>
+                  , monto:{" "}
+                  <b className="text-slate-900 dark:text-white font-mono">
+                    {formatMoney(invoiceToReconcile?.monto_total || 0)}
+                  </b>
+                  ). Para evitar duplicar timbres en el SAT, sigue estos pasos
+                  en orden:
+                </p>
+
+                {reconcileFeedback && (
+                  <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs font-medium text-amber-800 dark:text-amber-200">
+                    {reconcileFeedback}
+                  </div>
+                )}
+
+                {/* OPCIÓN 1: AUTO-RECUPERACIÓN EN DISCO */}
+                <div className="p-4 bg-white dark:bg-slate-800/80 border border-slate-200 dark:border-white/10 rounded-xl space-y-3">
+                  <div className="flex items-center gap-2">
+                    <HardDrive className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                    <h4 className="text-xs font-black uppercase tracking-wider text-slate-800 dark:text-white">
+                      1. Buscar automáticamente en el servidor
+                    </h4>
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Verifica si el XML timbrado alcanzó a guardarse en disco
+                    antes del corte de conexión y reconecta su UUID + PDF en un
+                    clic.
+                  </p>
+                  <Button
+                    type="button"
+                    onClick={handleAutoRecoverDisk}
+                    disabled={isReconciling}
+                    className="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold uppercase tracking-widest text-[10px]"
+                  >
+                    {isReconciling ? (
+                      <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                    ) : (
+                      <HardDrive className="h-4 w-4 mr-2" />
+                    )}
+                    Buscar y Recuperar del Servidor
+                  </Button>
+                </div>
+
+                {/* OPCIÓN 2: SUBIR XML OFICIAL DEL PAC */}
+                <div className="p-4 bg-white dark:bg-slate-800/80 border-l-4 border-purple-500 rounded-r-xl shadow-sm space-y-3">
+                  <div className="flex items-center gap-2">
+                    <Upload className="h-4 w-4 text-purple-600 dark:text-purple-400" />
+                    <h4 className="text-xs font-black uppercase tracking-wider text-purple-900 dark:text-purple-300">
+                      2. Ya existe en el PAC — Subir XML oficial
+                    </h4>
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Descarga el XML timbrado desde el portal de Solución
+                    Factible y súbelo aquí. El sistema valida RFC/folio, guarda
+                    el XML, actualiza la factura y genera el PDF corporativo.
+                  </p>
+                  <Input
+                    type="file"
+                    accept=".xml,text/xml,application/xml"
+                    disabled={isReconciling}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0] || null;
+                      setReconcileXmlFile(file);
+                      setReconcileFeedback(null);
+                    }}
+                    className="text-xs bg-slate-50 dark:bg-slate-900 cursor-pointer"
+                  />
+                  <Button
+                    type="button"
+                    onClick={handleReconcileWithXml}
+                    disabled={isReconciling || !reconcileXmlFile}
+                    className="w-full bg-purple-600 hover:bg-purple-700 text-white font-bold uppercase tracking-widest text-[10px]"
+                  >
+                    {isReconciling ? (
+                      <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                    ) : (
+                      <Upload className="h-4 w-4 mr-2" />
+                    )}
+                    Conciliar con XML del PAC y Generar PDF
+                  </Button>
+                </div>
+
+                {/* OPCIÓN 3: NO EXISTE EN PAC -> FORZAR RETIMBRADO */}
+                <div className="p-4 bg-orange-50/70 dark:bg-orange-950/20 border-l-4 border-orange-500 rounded-r-xl space-y-3">
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className="h-4 w-4 text-orange-600 dark:text-orange-400" />
+                    <h4 className="text-xs font-black uppercase tracking-wider text-orange-900 dark:text-orange-300">
+                      3. Confirmado que NO existe en el PAC — Retimbrar
+                    </h4>
+                  </div>
+                  <label className="flex items-start gap-2.5 text-xs text-orange-900 dark:text-orange-200 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={confirmNotInPac}
+                      onChange={(e) => setConfirmNotInPac(e.target.checked)}
+                      disabled={isReconciling}
+                      className="mt-0.5 rounded border-orange-400"
+                    />
+                    <span>
+                      Confirmo que revisé en el portal del PAC y el folio{" "}
+                      <b>
+                        {invoiceToReconcile?.folio_interno ||
+                          invoiceToReconcile?.folio}
+                      </b>{" "}
+                      NO fue timbrado ante el SAT.
+                    </span>
+                  </label>
+                  <Button
+                    type="button"
+                    onClick={handleForceRestamp}
+                    disabled={isReconciling || !confirmNotInPac}
+                    className="w-full bg-orange-600 hover:bg-orange-700 text-white font-bold uppercase tracking-widest text-[10px]"
+                  >
+                    {isReconciling ? (
+                      <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                    ) : (
+                      <FileSignature className="h-4 w-4 mr-2" />
+                    )}
+                    Forzar Retimbrado ante el SAT
+                  </Button>
+                </div>
+              </div>
+            </AlertDialogDescription>
+          </div>
+
+          <AlertDialogFooter className="p-4 bg-white dark:bg-slate-950 border-t border-slate-200 dark:border-white/10 shrink-0">
+            <AlertDialogCancel
+              disabled={isReconciling}
+              className="w-full sm:w-auto font-black uppercase tracking-widest text-[10px]"
+            >
+              Cerrar
+            </AlertDialogCancel>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
       <AgingExportModal
         open={isAgingModalOpen}
         onOpenChange={setIsAgingModalOpen}
