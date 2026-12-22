@@ -57,6 +57,9 @@ interface InvoiceDetailSheetProps {
   onOpenChange: (open: boolean) => void;
   invoice: ReceivableInvoice | null;
   onPayClick?: (invoice: ReceivableInvoice) => void;
+  onCreditNoteClick?: (invoice: ReceivableInvoice) => void;
+  onRefresh?: () => Promise<unknown> | unknown;
+  canCancelCreditNote?: boolean;
   onStampPayment?: (paymentId: number) => Promise<void>;
   onCancelPayments?: (paymentIds: number[]) => Promise<void>;
   onVerifySat?: (id: number) => Promise<void>;
@@ -76,6 +79,9 @@ export function InvoiceDetailSheet({
   onOpenChange,
   invoice,
   onPayClick,
+  onCreditNoteClick,
+  onRefresh,
+  canCancelCreditNote = false,
   onStampPayment,
   onCancelPayments,
   onVerifySat,
@@ -83,6 +89,8 @@ export function InvoiceDetailSheet({
 }: InvoiceDetailSheetProps) {
   const [stampingId, setStampingId] = useState<number | null>(null);
   const [cancelingId, setCancelingId] = useState<number | null>(null);
+  const [cancelingNcId, setCancelingNcId] = useState<number | null>(null);
+  const [verifyingNcId, setVerifyingNcId] = useState<number | null>(null);
   const [isRebuilding, setIsRebuilding] = useState<boolean>(false);
   const [isVerifying, setIsVerifying] = useState<boolean>(false);
   const [isRetrying, setIsRetrying] = useState<boolean>(false);
@@ -104,6 +112,7 @@ export function InvoiceDetailSheet({
   const displayFolio = rawFolio && rawFolio !== "S/F" ? rawFolio : uuid;
 
   const estatusStr = safeStr(inv.estatus).toUpperCase();
+  const statusSatUpper = safeStr(inv.status_sat).toUpperCase();
 
   const isCanceled = estatusStr === "CANCELADO";
   const inProcess = estatusStr === "PROCESO_CANCELACION";
@@ -209,6 +218,16 @@ export function InvoiceDetailSheet({
 
   const payments = rawPayments.filter(
     (p) => p.estatus !== "CANCELADO" && p.record_status !== "E",
+  );
+
+  const creditNotes: Array<any> = (
+    Array.isArray(inv.credit_notes) ? inv.credit_notes : []
+  ).filter(
+    (nc: any) =>
+      Boolean(nc?.uuid) ||
+      ["PROCESANDO", "PENDIENTE_TIMBRADO"].includes(
+        safeStr(nc?.status_sat).toUpperCase(),
+      ),
   );
 
   // ============================================================================
@@ -402,6 +421,72 @@ export function InvoiceDetailSheet({
     }
   };
 
+  const handleCancelCreditNote = async (nc: any) => {
+    if (!nc?.id || cancelingNcId) return;
+    if (
+      !window.confirm(
+        `¿Cancelar la Nota de Crédito ${nc.folio_interno} ante el SAT? Al aprobarse la cancelación se restaurará el saldo a esta factura.`,
+      )
+    ) {
+      return;
+    }
+
+    setCancelingNcId(nc.id);
+    const toastId = toast.loading(
+      `Enviando cancelación de ${nc.folio_interno} al SAT...`,
+    );
+
+    try {
+      const { data } = await axiosClient.post(
+        `/api/sat/credit-note/${nc.id}/cancel`,
+      );
+      toast.success(
+        data?.message || "Solicitud de cancelación enviada al SAT.",
+        { id: toastId },
+      );
+      if (onRefresh) await onRefresh();
+    } catch (error: any) {
+      const detail = error.response?.data?.detail;
+      toast.error(
+        typeof detail === "string"
+          ? detail
+          : "Error al cancelar la Nota de Crédito.",
+        { id: toastId },
+      );
+    } finally {
+      setCancelingNcId(null);
+    }
+  };
+
+  const handleVerifyCreditNoteSat = async (nc: any) => {
+    if (!nc?.id || verifyingNcId) return;
+    setVerifyingNcId(nc.id);
+    const toastId = toast.loading(
+      `Consultando estatus de ${nc.folio_interno} en el SAT...`,
+    );
+
+    try {
+      const { data } = await axiosClient.get(
+        `/api/finance/receivables/${nc.id}/verify-sat?doc_type=credit_note`,
+      );
+      toast.success(
+        data?.message || "Estatus de Nota de Crédito sincronizado con el SAT.",
+        { id: toastId },
+      );
+      if (onRefresh) await onRefresh();
+    } catch (error: any) {
+      const detail = error.response?.data?.detail;
+      toast.error(
+        typeof detail === "string"
+          ? detail
+          : "Error al consultar el SAT para esta Nota de Crédito.",
+        { id: toastId },
+      );
+    } finally {
+      setVerifyingNcId(null);
+    }
+  };
+
   const fC = (n: any) =>
     Number(n || 0).toLocaleString("es-MX", {
       style: "currency",
@@ -416,6 +501,22 @@ export function InvoiceDetailSheet({
         })
       : "—";
 
+  const fNcDate = (d: any) => {
+    if (!d || d === "—") return "—";
+    const str = String(d);
+    const safeDate =
+      str.includes("-") && !str.includes("T")
+        ? new Date(str.replace(/-/g, "/"))
+        : new Date(str);
+    return Number.isNaN(safeDate.getTime())
+      ? str
+      : safeDate.toLocaleDateString("es-MX", {
+          day: "2-digit",
+          month: "short",
+          year: "numeric",
+        });
+  };
+
   const fDT = (d: any) => {
     if (!d || d === "—") return "—";
     return new Date(d).toLocaleString("es-MX", {
@@ -428,6 +529,23 @@ export function InvoiceDetailSheet({
   };
 
   const isPaid = saldoPendiente <= 0;
+
+  const isEligibleForCreditNote =
+    !isPaid &&
+    !isCanceled &&
+    !inProcess &&
+    !isQueued &&
+    uuid !== "NO TIMBRADO" &&
+    !inv.is_nominal &&
+    ![
+      "PROVISIONAL",
+      "PROCESANDO",
+      "PENDIENTE_TIMBRADO",
+      "ERROR_SAT",
+      "CANCELADO",
+      "PROCESO_CANCELACION",
+      "PENDIENTE_CANCELAR_SAT",
+    ].includes(statusSatUpper);
 
   const xmlUrl = inv.xml_url || inv.xmlUrl;
   const pdfUrl = inv.pdf_url || inv.pdfUrl;
@@ -824,13 +942,23 @@ export function InvoiceDetailSheet({
               </div>
             </div>
 
-            <div className="flex flex-col sm:items-end w-full sm:w-auto shrink-0 mt-2 sm:mt-0">
+            <div className="flex flex-col sm:items-end gap-2 w-full sm:w-auto shrink-0 mt-2 sm:mt-0">
               {!isPaid && !isCanceled && onPayClick && (
                 <Button
                   onClick={() => onPayClick(invoice)}
                   className="w-full sm:w-auto bg-emerald-500 hover:bg-emerald-600 text-white font-black h-11 px-6 text-[11px] tracking-widest uppercase rounded-xl shadow-lg shadow-emerald-500/20 transition-all hover:scale-[1.02]"
                 >
                   <Banknote className="w-4 h-4 mr-2" /> Cobrar / Pagar
+                </Button>
+              )}
+
+              {isEligibleForCreditNote && onCreditNoteClick && (
+                <Button
+                  variant="outline"
+                  onClick={() => onCreditNoteClick(invoice)}
+                  className="w-full sm:w-auto border-indigo-200 bg-indigo-50/70 hover:bg-indigo-100 text-indigo-700 dark:border-indigo-800 dark:bg-indigo-950/40 dark:text-indigo-300 font-black h-9 px-4 text-[10px] tracking-widest uppercase rounded-xl"
+                >
+                  <Receipt className="w-3.5 h-3.5 mr-1.5" /> Nota de Crédito
                 </Button>
               )}
             </div>
@@ -1220,6 +1348,154 @@ export function InvoiceDetailSheet({
             )}
           </div>
  */}
+
+          {/* NOTAS DE CRÉDITO APLICADAS (CFDI EGRESO) */}
+          {creditNotes.length > 0 && (
+            <div>
+              <div className="flex justify-between items-center mb-3">
+                <h3 className="text-sm font-black text-foreground flex items-center gap-2 tracking-tight">
+                  <div className="p-1.5 bg-indigo-100 dark:bg-indigo-900/40 rounded-md">
+                    <Receipt className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                  </div>
+                  Notas de Crédito (CFDI Egreso)
+                  <span className="bg-indigo-100 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-400 px-2 py-0.5 rounded-full text-xs font-black">
+                    {creditNotes.length}
+                  </span>
+                </h3>
+              </div>
+
+              <div className="space-y-2.5">
+                {creditNotes.map((nc: any) => {
+                  const ncStatus = safeStr(
+                    nc.status_sat || "TIMBRADA",
+                  ).toUpperCase();
+                  const ncCanceled = ncStatus === "CANCELADO";
+                  const ncInProcess = ncStatus.includes("PROCESO");
+                  const ncError = ncStatus === "ERROR_SAT";
+                  const isCancelingNc = cancelingNcId === nc.id;
+                  const isVerifyingNc = verifyingNcId === nc.id;
+
+                  return (
+                    <div
+                      key={nc.id}
+                      className="p-4 rounded-xl border bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={cn(
+                              "font-mono text-sm font-black",
+                              ncCanceled || !nc.saldo_aplicado
+                                ? "line-through text-slate-400 dark:text-slate-500"
+                                : "text-rose-600 dark:text-rose-400",
+                            )}
+                          >
+                            -{fC(nc.monto_total)}
+                          </span>
+                          <Badge
+                            variant="outline"
+                            className={cn(
+                              "text-[9px] font-black uppercase",
+                              ncCanceled || ncError
+                                ? "bg-red-100 text-red-700 border-red-300"
+                                : ncInProcess
+                                  ? "bg-amber-100 text-amber-700 border-amber-300"
+                                  : "bg-emerald-100 text-emerald-700 border-emerald-300",
+                            )}
+                          >
+                            {ncStatus}
+                          </Badge>
+                          <span className="font-mono text-sm font-black text-rose-600 dark:text-rose-400">
+                            -{fC(nc.monto_total)}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-600 dark:text-slate-400 font-medium break-words">
+                          {nc.concepto}
+                        </p>
+                        <p className="text-[10px] font-mono text-slate-400 break-all">
+                          UUID: {nc.uuid || "SIN TIMBRAR"} •{" "}
+                          {fNcDate(nc.fecha_emision)}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
+                        {nc.uuid && (
+                          <>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="h-8 text-xs font-bold text-rose-600 bg-rose-50 hover:bg-rose-100"
+                              onClick={() =>
+                                downloadSatFile(
+                                  "pdf",
+                                  nc.uuid,
+                                  nc.folio_interno,
+                                )
+                              }
+                            >
+                              <FileText className="w-3.5 h-3.5 mr-1" /> PDF
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="h-8 text-xs font-bold text-blue-600 bg-blue-50 hover:bg-blue-100"
+                              onClick={() =>
+                                downloadSatFile(
+                                  "xml",
+                                  nc.uuid,
+                                  nc.folio_interno,
+                                )
+                              }
+                            >
+                              <FileCode2 className="w-3.5 h-3.5 mr-1" /> XML
+                            </Button>
+                          </>
+                        )}
+
+                        {nc.uuid && ncInProcess && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={isVerifyingNc}
+                            onClick={() => handleVerifyCreditNoteSat(nc)}
+                            className="h-8 text-[10px] font-bold uppercase text-amber-700 border-amber-300 bg-amber-50 hover:bg-amber-100"
+                            title="Consultar estatus real en el SAT"
+                          >
+                            {isVerifyingNc ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <RefreshCw className="w-3.5 h-3.5" />
+                            )}
+                          </Button>
+                        )}
+
+                        {canCancelCreditNote &&
+                          nc.uuid &&
+                          !ncCanceled &&
+                          !ncInProcess && (
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              disabled={isCancelingNc}
+                              onClick={() => handleCancelCreditNote(nc)}
+                              title="Cancelar Nota de Crédito en SAT y restaurar saldo"
+                              className="h-8 w-8 text-rose-500 hover:text-rose-700 hover:bg-rose-50"
+                            >
+                              {isCancelingNc ? (
+                                <Loader2 className="w-4 h-4 animate-spin" />
+                              ) : (
+                                <Trash2 className="w-4 h-4" />
+                              )}
+                            </Button>
+                          )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* HISTORIAL DE ARCHIVOS Y VERSIONES */}
           {groupedHistory.length > 0 && (
             <>

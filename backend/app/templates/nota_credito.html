@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <style>
+      {% include "assets/style.css" %}
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="header-container">
+        <table style="table-layout: fixed">
+          <tr>
+            <td width="20%" valign="middle">
+              {% if logo_src %}
+              <img src="{{ logo_src }}" class="logo-img" alt="Logo" />
+              {% else %}
+              <div class="header-company">
+                {{ nombre_emisor or 'RÁPIDOS 3T' }}
+              </div>
+              {% endif %}
+            </td>
+
+            <td
+              width="58%"
+              valign="top"
+              style="font-size: 7pt; line-height: 1.35"
+            >
+              <div
+                class="bold text-dark"
+                style="font-size: 10pt; margin-bottom: 2px"
+              >
+                {{ nombre_emisor or 'RÁPIDOS 3T' }}
+              </div>
+              <div>
+                <span class="bold text-muted">RFC:</span>
+                <span class="text-dark"
+                  >{{ rfc_emisor or 'RTX110624KP5' }}</span
+                >
+              </div>
+              <div class="text-muted">
+                C.P. EXPEDICIÓN: {{ cp_emisor or '91808' }}
+              </div>
+              <div>
+                <span class="bold text-muted">Régimen Fiscal (Emisor):</span>
+                <span class="text-dark">{{ regimen_emisor or '624' }}</span>
+              </div>
+              <div class="text-muted" style="margin-top: 4px">
+                DESARROLLO URBANO, MANZANA 3, LOTE 10 Y 11, COL. RENACIMIENTO,
+                C.P. 91808,<br />
+                VERACRUZ, VER. Tel. 2291000240
+              </div>
+            </td>
+
+            <td width="22%" valign="top">
+              <div
+                class="right text-muted"
+                style="font-size: 6.5pt; margin-bottom: 6px; font-weight: 600"
+              >
+                Página <span class="page-number"></span> de
+                <span class="page-count"></span>
+              </div>
+              <div class="folio-badge center">
+                <div class="folio-badge-title">CFDI EGRESO (N. CRÉDITO)</div>
+                <div class="folio-badge-content">
+                  <div
+                    class="text-primary bold"
+                    style="font-size: 12pt; margin-bottom: 3px"
+                  >
+                    {{ folio_interno }}
+                  </div>
+                  <div style="font-size: 5.5pt; color: #64748b">
+                    Fecha y Hora:<br />
+                    <span class="text-dark bold">{{ fecha_emision }}</span>
+                  </div>
+                </div>
+              </div>
+            </td>
+          </tr>
+        </table>
+      </div>
+
+      <div class="bento-card">
+        <div class="bento-card-header">Datos del Cliente (Receptor)</div>
+        <table class="grid-table">
+          <tr>
+            <td width="40%">
+              <span class="grid-label">Nombre o Razón Social</span>
+              <span class="bold text-dark" style="font-size: 7.5pt"
+                >{{ nombre_cliente }}</span
+              >
+            </td>
+            <td width="20%">
+              <span class="grid-label">RFC</span>
+              <span class="bold text-dark">{{ rfc_cliente }}</span>
+            </td>
+            <td width="40%">
+              <span class="grid-label text-primary"
+                >Régimen Fiscal (Receptor)</span
+              >
+              <span class="bold text-dark">{{ regimen_cliente }}</span>
+            </td>
+          </tr>
+          <tr>
+            <td colspan="2">
+              <span class="grid-label">Dirección Fiscal</span>
+              <span class="text-dark">{{ direccion_cliente }}</span>
+            </td>
+            <td>
+              <span class="grid-label">C.P. Receptor</span>
+              <span class="text-dark">{{ cp_cliente }}</span>
+            </td>
+          </tr>
+        </table>
+      </div>
+    </header>
+
+    <footer>
+      <div class="bold text-dark" style="font-size: 7.5pt; margin-bottom: 2px">
+        Importe con letra:
+      </div>
+      <div style="font-size: 7pt; margin-bottom: 4px; color: #666666">
+        {{ importe_letra }}
+      </div>
+      <div class="bold" style="font-size: 7.5pt; color: #333333">
+        Este documento es una representación impresa de un CFDI de Egreso (Nota
+        de Crédito).
+      </div>
+
+      <div class="elegant-divider"></div>
+
+      <table style="table-layout: fixed; width: 100%">
+        <tr>
+          <td style="width: 120px; vertical-align: top">
+            <div
+              style="
+                background: white;
+                border: 1px solid #e5e7eb;
+                border-radius: 0.5rem;
+                padding: 4px;
+                display: inline-block;
+              "
+            >
+              <img
+                src="{{ qr_src }}"
+                style="width: 108px; height: 108px; display: block"
+              />
+            </div>
+          </td>
+          <td style="vertical-align: top; padding-left: 8px">
+            <table class="sat-table">
+              <tr class="sat-table-header">
+                <td style="width: 40%">Folio Fiscal (UUID)</td>
+                <td style="width: 30%">No. Certificado SAT</td>
+                <td style="width: 30%">Fecha Certificación</td>
+              </tr>
+              <tr>
+                <td class="bold text-dark">{{ uuid }}</td>
+                <td class="bold text-dark">{{ cert_sat }}</td>
+                <td class="bold text-dark">{{ fecha_emision }}</td>
+              </tr>
+            </table>
+
+            <div class="sello-wrapper">
+              <div class="sello-title">Sello Digital del Emisor</div>
+              <div class="sello-text">{{ sello_emisor }}</div>
+            </div>
+          </td>
+        </tr>
+      </table>
+
+      <div class="sello-wrapper">
+        <div class="sello-title">Sello Digital del SAT</div>
+        <div class="sello-text">{{ sello_sat }}</div>
+      </div>
+      <div class="sello-wrapper" style="margin-bottom: 0">
+        <div class="sello-title">
+          Cadena Original del Complemento de Certificación
+        </div>
+        <div class="sello-text">{{ cadena_original }}</div>
+      </div>
+    </footer>
+
+    <main>
+      <div class="bento-card">
+        <div class="bento-card-header">Datos Fiscales del Comprobante</div>
+        <table class="grid-table">
+          <tr>
+            <td width="28%">
+              <span class="grid-label">Uso CFDI</span>
+              <span class="text-dark">
+                {{ uso_cfdi }} {% if uso_cfdi == 'G02' %}(Devoluciones,
+                descuentos o bonificaciones) {% elif uso_cfdi == 'S01' %}(Sin
+                efectos fiscales) {% endif %}
+              </span>
+            </td>
+            <td width="27%">
+              <span class="grid-label">Método de Pago</span>
+              <span class="text-dark">
+                {{ metodo_pago }} {% if metodo_pago == 'PUE' %}(Pago en una sola
+                exhibición) {% elif metodo_pago == 'PPD' %}(Pago en
+                parcialidades o diferido) {% endif %}
+              </span>
+            </td>
+            <td width="17%">
+              <span class="grid-label">Moneda</span>
+              <span class="bold text-dark">{{ moneda }}</span>
+              {% if moneda and moneda != 'MXN' %}
+              <div style="font-size: 6.5pt; color: #64748b">T.C.: {{ tc }}</div>
+              {% endif %}
+            </td>
+            <td width="28%">
+              <span class="grid-label">Forma de Pago</span>
+              <span class="text-dark">
+                {{ forma_pago }} {% if forma_pago == '01' %}(Efectivo) {% elif
+                forma_pago == '03' %}(Transferencia electrónica) {% elif
+                forma_pago == '15' %}(Condonación) {% elif forma_pago == '17'
+                %}(Compensación) {% elif forma_pago == '23' %}(Novación) {% elif
+                forma_pago == '27' %}(A satisfacción del acreedor) {% elif
+                forma_pago == '99' %}(Por definir) {% endif %}
+              </span>
+            </td>
+          </tr>
+        </table>
+      </div>
+
+      <div class="bento-card">
+        <div
+          class="bento-card-header"
+          style="color: #4f46e5; border-left-color: #4f46e5"
+        >
+          CFDI Relacionado (Documento Origen)
+        </div>
+        <table class="grid-table">
+          <tr>
+            <td width="35%">
+              <span class="grid-label">Tipo de Relación SAT</span>
+              <span class="bold text-dark">
+                {{ tipo_relacion or '01' }} - {% if (tipo_relacion or '01') ==
+                '01' %} Nota de crédito de los documentos relacionados {% elif
+                tipo_relacion == '03' %} Devolución de mercancía sobre facturas
+                o traslados previos {% else %} Documento relacionado {% endif %}
+              </span>
+            </td>
+            <td width="20%">
+              <span class="grid-label">Folio Origen</span>
+              <span class="bold text-dark"
+                >{{ folio_factura_origen or 'N/A' }}</span
+              >
+            </td>
+            <td width="45%">
+              <span class="grid-label">UUID Fiscal Relacionado</span>
+              <span
+                class="bold text-dark"
+                style="font-family: monospace; font-size: 7pt"
+              >
+                {{ uuid_relacionado or 'N/A' }}
+              </span>
+            </td>
+          </tr>
+        </table>
+      </div>
+
+      <table class="table-main">
+        <thead>
+          <tr>
+            <td width="15%" class="center">CÓDIGO SAT</td>
+            <td width="10%" class="center">CANT.</td>
+            <td width="12%" class="center">UNIDAD</td>
+            <td width="33%">CONCEPTO / DESCRIPCIÓN</td>
+            <td width="15%" class="right">UNITARIO</td>
+            <td width="15%" class="right">IMPORTE</td>
+          </tr>
+        </thead>
+        <tbody>
+          {% for c in conceptos %}
+          <tr>
+            <td class="center text-muted bold">{{ c.clave }}</td>
+            <td class="center text-dark">{{ c.cantidad }}</td>
+            <td class="center text-dark">{{ c.unidad }}</td>
+            <td>
+              <span class="bold text-dark">{{ c.descripcion }}</span><br />
+              <span style="font-size: 6pt; color: #64748b"
+                >{{ c.detalles_extra }}</span
+              >
+            </td>
+            <td class="right text-dark">$ {{ c.precio }}</td>
+            <td class="right bold text-dark">$ {{ c.importe }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+
+      <table style="margin-top: 12px; width: 100%; table-layout: fixed">
+        <tr>
+          <td width="65%"></td>
+          <td width="35%">
+            <div class="bento-card" style="padding: 8px">
+              <table style="font-size: 7.5pt; width: 100%">
+                <tr>
+                  <td class="right text-muted">SubTotal:</td>
+                  <td class="right bold">$ {{ subtotal }}</td>
+                </tr>
+                <tr>
+                  <td class="right text-muted">IVA Trasladado:</td>
+                  <td class="right bold">$ {{ iva }}</td>
+                </tr>
+                {% if retenciones and retenciones != '0.00' %}
+                <tr>
+                  <td class="right text-muted">Retención IVA 4%:</td>
+                  <td class="right text-primary">-$ {{ retenciones }}</td>
+                </tr>
+                {% endif %}
+                <tr style="font-size: 10pt; color: #0f172a">
+                  <td class="right bold">TOTAL EGRESO:</td>
+                  <td class="right bold text-action">$ {{ total }}</td>
+                </tr>
+              </table>
+            </div>
+          </td>
+        </tr>
+      </table>
+    </main>
+  </body>
+</html>

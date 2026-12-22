@@ -150,6 +150,84 @@ def generar_factura_libre(invoice_data: dict, db: Session = Depends(get_db)):
 
 
 # ==============================================================
+# NOTAS DE CRÉDITO (CFDI 4.0 DE EGRESO - AISLADO)
+# ==============================================================
+class CreditNoteCreatePayload(BaseModel):
+    invoice_id: int
+    subtotal: float
+    aplicar_iva: bool = True
+    aplicar_retencion: bool = False
+    tipo_relacion: str = "01"
+    forma_pago: str = "15"
+    metodo_pago: str = "PUE"
+    concepto: Optional[str] = None
+    clave_prod_serv: str = "84111506"
+    clave_unidad: str = "ACT"
+    tipo_cambio: Optional[float] = None
+
+
+@router.post("/stamp/credit-note", response_model=dict)
+def stamp_credit_note(
+    payload: CreditNoteCreatePayload,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(RequirePermission("sat:stamp_cfdi")),
+):
+    """
+    Timbra una Nota de Crédito (CFDI 4.0 Tipo E, UsoCFDI G02) usando CreditNoteService
+    y descuenta el saldo de la factura origen sin tocar bancos ni el motor de Carta Porte.
+    """
+    verificar_doble_clic(f"stamp_credit_note_inv_{payload.invoice_id}")
+    from app.integrations.sat.credit_note_service import CreditNoteService
+
+    service = CreditNoteService(db)
+    try:
+        nc = service.crear_y_timbrar_nota_credito(
+            payload.model_dump() if hasattr(payload, "model_dump") else payload.dict(),
+            user_id=current_user.id,
+        )
+        return {
+            "status": "success",
+            "message": f"Nota de Crédito {nc.folio_interno} timbrada y aplicada exitosamente.",
+            "data": {
+                "credit_note_id": nc.id,
+                "invoice_id": nc.invoice_id,
+                "folio_interno": nc.folio_interno,
+                "uuid": nc.uuid,
+                "monto_total": nc.monto_total,
+                "pdf_url": nc.pdf_url,
+                "xml_url": nc.xml_url,
+            },
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        custom_error = parse_sat_error(e)
+        raise HTTPException(status_code=400, detail=custom_error)
+
+
+@router.post("/credit-note/{credit_note_id}/cancel", response_model=dict)
+def cancel_credit_note_sat(
+    credit_note_id: int,
+    motivo: str = "02",
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(RequirePermission("finance:cancel_invoice")),
+):
+    """
+    Cancela una Nota de Crédito ante el SAT y restaura el saldo de la factura origen
+    cuando la cancelación es aprobada.
+    """
+    verificar_doble_clic(f"cancel_credit_note_{credit_note_id}", tiempo_espera=15)
+    from app.integrations.sat.credit_note_service import CreditNoteService
+
+    service = CreditNoteService(db)
+    return service.cancelar_nota_credito_sat(
+        credit_note_id=credit_note_id,
+        motivo=motivo or "02",
+        user_id=current_user.id,
+    )
+
+
+# ==============================================================
 # NUEVO: ENDPOINT EXCLUSIVO PARA FACTURAS CXC PROVISIONALES
 # ==============================================================
 
@@ -583,14 +661,12 @@ def download_invoice_pdf(uuid: str, db: Session = Depends(get_db)):
     import re
     from app.models import models
 
-    # Limpiamos el UUID
     match = re.search(
         r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
         str(uuid),
     )
     clean_uuid = match.group(0) if match else str(uuid)
 
-    # FIX: Usamos el servicio base para que lea la carpeta EXACTA de tu servidor de Producción
     service = CartaPorteService(db)
 
     pdf_path_upper = service.storage_dir / f"{clean_uuid.upper()}.pdf"
@@ -606,9 +682,6 @@ def download_invoice_pdf(uuid: str, db: Session = Depends(get_db)):
             detail=f"Error 404: El PDF no se encuentra físicamente en la ruta {service.storage_dir}",
         )
 
-    # =========================================================
-    # NUEVA LÓGICA: CONSTRUIR EL NOMBRE DEL ARCHIVO DE DESCARGA
-    # =========================================================
     factura = (
         db.query(models.ReceivableInvoice)
         .filter(models.ReceivableInvoice.uuid == clean_uuid)
@@ -616,20 +689,24 @@ def download_invoice_pdf(uuid: str, db: Session = Depends(get_db)):
     )
 
     if factura:
-        # folio_interno ya trae "CP-15", "F-22", "COM-1", etc.
         folio = factura.folio_interno or "SINFOLIO"
         rfc = factura.client.rfc if factura.client else "XAXX010101000"
-
-        # Formato: CP-15_XAXX010101000_UUID.pdf
         nombre_descarga = f"{folio}_{rfc}_{clean_uuid.upper()}.pdf"
     else:
-        # Fallback por si la factura no está en la base de datos por alguna razón
-        nombre_descarga = f"CFDI_{clean_uuid.upper()}.pdf"
-    # =========================================================
+        nc = (
+            db.query(models.ReceivableCreditNote)
+            .filter(models.ReceivableCreditNote.uuid == clean_uuid)
+            .first()
+        )
+        if nc:
+            rfc = nc.client.rfc if nc.client else "XAXX010101000"
+            nombre_descarga = f"{nc.folio_interno}_{rfc}_{clean_uuid.upper()}.pdf"
+        else:
+            nombre_descarga = f"CFDI_{clean_uuid.upper()}.pdf"
 
     return FileResponse(
         path=str(pdf_path),
-        filename=nombre_descarga,  # <--- Se asigna el nuevo nombre aquí
+        filename=nombre_descarga,
         media_type="application/pdf",
         content_disposition_type="attachment",
     )
@@ -646,7 +723,6 @@ def download_invoice_xml(uuid: str, db: Session = Depends(get_db)):
     )
     clean_uuid = match.group(0) if match else str(uuid)
 
-    # FIX: Usamos el servicio base para encontrar la carpeta
     service = CartaPorteService(db)
 
     xml_path_upper = service.storage_dir / f"{clean_uuid.upper()}.xml"
@@ -662,9 +738,6 @@ def download_invoice_xml(uuid: str, db: Session = Depends(get_db)):
             detail=f"Error 404: El XML no se encuentra físicamente en la ruta {service.storage_dir}",
         )
 
-    # =========================================================
-    # NUEVA LÓGICA: CONSTRUIR EL NOMBRE DEL ARCHIVO DE DESCARGA
-    # =========================================================
     factura = (
         db.query(models.ReceivableInvoice)
         .filter(models.ReceivableInvoice.uuid == clean_uuid)
@@ -672,20 +745,24 @@ def download_invoice_xml(uuid: str, db: Session = Depends(get_db)):
     )
 
     if factura:
-        # folio_interno ya trae "CP-15", "F-22", "COM-1", etc.
         folio = factura.folio_interno or "SINFOLIO"
         rfc = factura.client.rfc if factura.client else "XAXX010101000"
-
-        # Formato: CP-15_XAXX010101000_UUID.xml
         nombre_descarga = f"{folio}_{rfc}_{clean_uuid.upper()}.xml"
     else:
-        # Fallback por si no existe
-        nombre_descarga = f"CFDI_{clean_uuid.upper()}.xml"
-    # =========================================================
+        nc = (
+            db.query(models.ReceivableCreditNote)
+            .filter(models.ReceivableCreditNote.uuid == clean_uuid)
+            .first()
+        )
+        if nc:
+            rfc = nc.client.rfc if nc.client else "XAXX010101000"
+            nombre_descarga = f"{nc.folio_interno}_{rfc}_{clean_uuid.upper()}.xml"
+        else:
+            nombre_descarga = f"CFDI_{clean_uuid.upper()}.xml"
 
     return FileResponse(
         path=str(xml_path),
-        filename=nombre_descarga,  # <--- Se asigna el nuevo nombre aquí
+        filename=nombre_descarga,
         media_type="application/xml",
         content_disposition_type="attachment",
     )
