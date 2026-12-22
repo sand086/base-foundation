@@ -1651,6 +1651,63 @@ class ReceivableInvoice(AuditMixin, Base):
     cartas_porte_hijas = relationship(
         "ReceivableInvoice", back_populates="factura_padre"
     )
+    credit_notes = relationship(
+        "ReceivableCreditNote",
+        back_populates="invoice",
+        cascade="all, delete-orphan",
+    )
+
+
+class ReceivableCreditNote(AuditMixin, Base):
+    __tablename__ = "receivable_credit_notes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    invoice_id = Column(
+        Integer,
+        ForeignKey("receivable_invoices.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    client_id = Column(
+        Integer,
+        ForeignKey("clients.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+
+    folio_interno = Column(String(50), unique=True, nullable=False)
+    uuid = Column(String(36), unique=True, nullable=True, index=True)
+    uuid_relacionado = Column(String(36), nullable=False)
+    tipo_relacion = Column(String(5), nullable=False, default="01")
+    uso_cfdi = Column(String(10), nullable=False, default="G02")
+    metodo_pago = Column(String(5), nullable=False, default="PUE")
+    forma_pago = Column(String(5), nullable=False, default="15")
+    moneda = Column(String(10), nullable=False, default="MXN")
+    tipo_cambio = Column(Float, nullable=False, default=1.0)
+
+    subtotal = Column(Float, nullable=False, default=0.0)
+    iva = Column(Float, nullable=False, default=0.0)
+    retenciones = Column(Float, nullable=False, default=0.0)
+    monto_total = Column(Float, nullable=False, default=0.0)
+    concepto = Column(String(255), nullable=False)
+    fecha_emision = Column(Date, nullable=False, default=date.today)
+
+    status_sat = Column(String(50), nullable=False, default="PROCESANDO")
+    saldo_aplicado = Column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+
+    motivo_cancelacion = Column(String(5), nullable=True)
+    fecha_cancelacion = Column(DateTime(timezone=True), nullable=True)
+    intentos_cancelacion = Column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    detalle_sat = Column(Text, nullable=True)
+    pdf_url = Column(String(500), nullable=True)
+    xml_url = Column(String(500), nullable=True)
+
+    invoice = relationship("ReceivableInvoice", back_populates="credit_notes")
+    client = relationship("Client")
 
 
 class SatRetryQueue(AuditMixin, Base):

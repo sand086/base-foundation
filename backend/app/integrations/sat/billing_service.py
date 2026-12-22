@@ -2677,14 +2677,21 @@ class BillingService:
         )
         return "02", None
 
+   
     def cancelar_factura_sat(
         self, invoice_id: int, motivo: str = "02", uuid_sustituto: str = None
     ):
         """
         Método inteligente para cancelar un CFDI en el SAT.
-        Incluye validación Multi-CP, Anti-Error 621 (Solución Factible) y protección de Rollback.
+        Incluye validación Multi-CP, Anti-Error 621 (Solución Factible),
+        candado si existen Notas de Crédito vigentes y protección de Rollback.
         """
-        from app.models.models import ReceivableInvoice, AuditLog
+        from app.models.models import (
+            ReceivableInvoice,
+            ReceivableCreditNote,
+            RecordStatus,
+            AuditLog,
+        )
         from datetime import datetime
 
         factura = (
@@ -2695,6 +2702,24 @@ class BillingService:
 
         if not factura or not factura.uuid:
             raise ValueError("Factura no encontrada o no tiene UUID timbrado.")
+
+        ncs_vivas = (
+            self.db.query(ReceivableCreditNote)
+            .filter(
+                ReceivableCreditNote.invoice_id == factura.id,
+                ReceivableCreditNote.record_status != RecordStatus.ELIMINADO,
+                ReceivableCreditNote.status_sat.in_(
+                    ["TIMBRADA", "TIMBRADO", "VIGENTE", "PROCESO_CANCELACION"]
+                ),
+            )
+            .all()
+        )
+        if ncs_vivas:
+            folios_nc = ", ".join([n.folio_interno for n in ncs_vivas])
+            raise ValueError(
+                f"Bloqueo Fiscal: Esta factura tiene Notas de Crédito vigentes ({folios_nc}). "
+                "Cancela primero la Nota de Crédito ante el SAT."
+            )
 
         motivo_final, uuid_sustituto_final = self._resolver_motivo_cancelacion(
             factura=factura,
@@ -2847,7 +2872,7 @@ class BillingService:
                 factura.status_sat = "TIMBRADA"
                 factura.estatus = "pendiente"
                 factura.saldo_pendiente = factura.monto_total
-                factura.detalle_sat = "Error 305: Problema criptográfico. El certificado no coincide con la fecha del comprobante."
+                factura.detalle_sat = "Error 305: Problema criptográfico. El certificado no coincide con la fecha del certificado."
                 factura.intentos_cancelacion += 1
                 self.db.commit()
                 raise Exception(
@@ -2864,6 +2889,7 @@ class BillingService:
                 raise Exception(
                     f"Cancelación rechazada por el SAT o el Proveedor: {str(e)}"
                 )
+
 
     def procesar_cancelaciones_pendientes(self):
         facturas_pendientes = (

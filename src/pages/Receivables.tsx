@@ -64,6 +64,7 @@ import {
 import { Input } from "@/components/ui/input";
 
 import { CreateInvoiceModal } from "@/features/receivables/components/CreateInvoiceModal";
+import { CreateCreditNoteModal } from "@/features/receivables/components/CreateCreditNoteModal";
 import { InvoiceDetailSheet } from "@/features/receivables/components/InvoiceDetailSheet";
 import { ClientRegisterPaymentModal } from "@/features/treasury/components/ClientRegisterPaymentModal";
 import { AccountStatementModal } from "@/features/receivables/components/AccountStatementModal";
@@ -108,6 +109,10 @@ export default function Receivables() {
 
   const [isRefactorModalOpen, setIsRefactorModalOpen] = useState(false);
   const [invoiceToRefactor, setInvoiceToRefactor] = useState<any>(null);
+
+  const [isCreditNoteModalOpen, setIsCreditNoteModalOpen] = useState(false);
+  const [invoiceForCreditNote, setInvoiceForCreditNote] =
+    useState<ReceivableInvoice | null>(null);
 
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
   const [isCancelModalOpen, setIsCancelModalOpen] = useState(false);
@@ -283,12 +288,21 @@ export default function Receivables() {
     if (searchTerm) {
       const lowerTerm = searchTerm.toLowerCase();
       filtered = filtered.filter((inv) => {
+        const matchesCreditNote =
+          Array.isArray((inv as any).credit_notes) &&
+          (inv as any).credit_notes.some(
+            (nc: any) =>
+              nc?.folio_interno?.toLowerCase().includes(lowerTerm) ||
+              nc?.uuid?.toLowerCase().includes(lowerTerm),
+          );
+
         return (
           inv.folio_interno?.toLowerCase().includes(lowerTerm) ||
           inv.cliente?.toLowerCase().includes(lowerTerm) ||
           inv.uuid?.toLowerCase().includes(lowerTerm) ||
           inv.concepto?.toLowerCase().includes(lowerTerm) ||
-          inv.uuid_relacionado?.toLowerCase().includes(lowerTerm)
+          inv.uuid_relacionado?.toLowerCase().includes(lowerTerm) ||
+          matchesCreditNote
         );
       });
     }
@@ -344,7 +358,15 @@ export default function Receivables() {
     filteredInvoices.forEach((inv) => {
       const monto = Number(inv.monto_total) || 0;
       const saldo = Number(inv.saldo_pendiente) || 0;
-      const cobrado = monto - saldo > 0 ? monto - saldo : 0;
+      const ncsAplicadas = Array.isArray((inv as any).credit_notes)
+        ? (inv as any).credit_notes.reduce((acc: number, nc: any) => {
+            return nc?.saldo_aplicado
+              ? acc + (Number(nc.monto_total) || 0)
+              : acc;
+          }, 0)
+        : 0;
+      const cobradoNeto = monto - saldo - ncsAplicadas;
+      const cobrado = cobradoNeto > 0 ? cobradoNeto : 0;
 
       totalFacturado += monto;
       totalCobrado += cobrado;
@@ -666,6 +688,15 @@ export default function Receivables() {
             row.status_sat === "provisional" ||
             !row.uuid;
 
+          const hasActiveCreditNote =
+            Array.isArray((row as any).credit_notes) &&
+            (row as any).credit_notes.some((nc: any) => {
+              const st = String(nc?.status_sat || "").toUpperCase();
+              return (
+                Boolean(nc?.uuid) && st !== "CANCELADO" && st !== "ERROR_SAT"
+              );
+            });
+
           return (
             <div className="flex flex-col items-start gap-1">
               <div className="flex items-center gap-2">
@@ -684,6 +715,12 @@ export default function Receivables() {
                   </div>
                 )}
               </div>
+
+              {hasActiveCreditNote && (
+                <Badge className="bg-indigo-100 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300 text-[9px] uppercase tracking-widest border-none mt-0.5">
+                  NC APLICADA
+                </Badge>
+              )}
 
               {isProvisional && (
                 <Badge className="bg-purple-100 text-purple-700 dark:bg-purple-500/20 dark:text-purple-300 text-[9px] uppercase tracking-widest border-none mt-0.5">
@@ -848,6 +885,19 @@ export default function Receivables() {
 
           const isStamped = !!row.uuid;
           const isInProcess = row.estatus === "PROCESO_CANCELACION";
+          const statusSatUpper = String(row.status_sat || "").toUpperCase();
+          const canEmitCreditNote =
+            isStamped &&
+            !isProvisional &&
+            !isInProcess &&
+            !row.is_nominal &&
+            (row.saldo_pendiente || 0) > 0 &&
+            ![
+              "CANCELADO",
+              "PROCESO_CANCELACION",
+              "PENDIENTE_CANCELAR_SAT",
+              "ERROR_SAT",
+            ].includes(statusSatUpper);
 
           return (
             <DropdownMenu>
@@ -989,18 +1039,33 @@ export default function Receivables() {
                     )}
 
                     {isStamped && !isInProcess && canCreate && canStamp && (
-                      <DropdownMenuItem
-                        onClick={() => {
-                          setInvoiceToRefactor({
-                            ...row,
-                            viaje_id: row.viaje_id || (row as any).trip_id,
-                          });
-                          setIsRefactorModalOpen(true);
-                        }}
-                        className="gap-2 font-bold text-xs cursor-pointer text-orange-600 dark:text-orange-400 focus:bg-orange-50 dark:focus:bg-orange-900/30 rounded-md"
-                      >
-                        <RefreshCw className="h-4 w-4" /> Refacturar CFDI
-                      </DropdownMenuItem>
+                      <>
+                        {canEmitCreditNote && (
+                          <DropdownMenuItem
+                            onClick={() => {
+                              setInvoiceForCreditNote(row);
+                              setIsCreditNoteModalOpen(true);
+                            }}
+                            className="gap-2 font-bold text-xs cursor-pointer text-indigo-600 dark:text-indigo-400 focus:bg-indigo-50 dark:focus:bg-indigo-900/30 rounded-md"
+                          >
+                            <ReceiptText className="h-4 w-4" /> Emitir Nota de
+                            Crédito
+                          </DropdownMenuItem>
+                        )}
+
+                        <DropdownMenuItem
+                          onClick={() => {
+                            setInvoiceToRefactor({
+                              ...row,
+                              viaje_id: row.viaje_id || (row as any).trip_id,
+                            });
+                            setIsRefactorModalOpen(true);
+                          }}
+                          className="gap-2 font-bold text-xs cursor-pointer text-orange-600 dark:text-orange-400 focus:bg-orange-50 dark:focus:bg-orange-900/30 rounded-md"
+                        >
+                          <RefreshCw className="h-4 w-4" /> Refacturar CFDI
+                        </DropdownMenuItem>
+                      </>
                     )}
                   </>
                 )}
@@ -1062,6 +1127,11 @@ export default function Receivables() {
   const requireSatCancel = isMassCancel
     ? selectedRows.some((r) => r.uuid)
     : !!invoiceToCancel?.uuid;
+
+  const activeSelectedInvoice = selectedInvoice
+    ? formattedInvoices.find((i) => i.id === selectedInvoice.id) ||
+      selectedInvoice
+    : null;
 
   return (
     <div className="space-y-6 pb-20 animate-page-enter relative">
@@ -1361,10 +1431,32 @@ export default function Receivables() {
         invoiceToRefactor={invoiceToRefactor}
         onSubmit={handleCreateInvoice}
       />
+      <CreateCreditNoteModal
+        open={isCreditNoteModalOpen}
+        onOpenChange={(isOpen) => {
+          setIsCreditNoteModalOpen(isOpen);
+          if (!isOpen) setInvoiceForCreditNote(null);
+        }}
+        invoice={invoiceForCreditNote}
+        onSuccess={async () => {
+          if (refreshReceivables) await refreshReceivables();
+        }}
+      />
       <InvoiceDetailSheet
         open={isDetailSheetOpen}
         onOpenChange={setIsDetailSheetOpen}
-        invoice={selectedInvoice}
+        invoice={activeSelectedInvoice}
+        onRefresh={refreshReceivables}
+        canCancelCreditNote={canCancel}
+        onCreditNoteClick={
+          canCreate && canStamp
+            ? (inv) => {
+                setIsDetailSheetOpen(false);
+                setInvoiceForCreditNote(inv);
+                setIsCreditNoteModalOpen(true);
+              }
+            : undefined
+        }
         onPayClick={(inv) => {
           setInvoicesToPay([inv]);
           setIsPaymentModalOpen(true);
@@ -1593,7 +1685,7 @@ export default function Receivables() {
                     {invoiceToReconcile?.folio_interno ||
                       invoiceToReconcile?.folio}
                   </span>{" "}
-                  • Estatus SAT:{" "}
+                  - Estatus SAT:{" "}
                   <span className="text-amber-600 dark:text-amber-400">
                     {invoiceToReconcile?.status_sat || "PROVISIONAL"}
                   </span>
@@ -1695,7 +1787,7 @@ export default function Receivables() {
                 <div className="p-4 bg-orange-50/70 dark:bg-orange-950/20 border-l-4 border-orange-500 rounded-r-xl space-y-3">
                   <div className="flex items-center gap-2">
                     <AlertTriangle className="h-4 w-4 text-orange-600 dark:text-orange-400" />
-                    <h4 className="text-xs font-black uppercase tracking-wider text-orange-900 dark:text-orange-300">
+                    <h4 className="text-xs font-black uppercase tracking-wider text-orange-900 dark:text-purple-300">
                       3. Confirmado que NO existe en el PAC — Retimbrar
                     </h4>
                   </div>

@@ -360,12 +360,15 @@ def get_receivable_invoices(
     skip: int = 0, limit: int = 5000, db: Session = Depends(get_db)
 ):
     try:
+        from sqlalchemy.orm import selectinload
+
         invoices = (
             db.query(models.ReceivableInvoice)
             .options(
                 joinedload(models.ReceivableInvoice.client),
                 joinedload(models.ReceivableInvoice.payments),
                 joinedload(models.ReceivableInvoice.trip),
+                selectinload(models.ReceivableInvoice.credit_notes),
             )
             .filter(
                 models.ReceivableInvoice.record_status != models.RecordStatus.ELIMINADO,
@@ -396,6 +399,41 @@ def get_receivable_invoices(
                 for p in inv.payments
             ]
 
+            credit_notes_list = [
+                {
+                    "id": nc.id,
+                    "folio_interno": nc.folio_interno,
+                    "uuid": nc.uuid,
+                    "uuid_relacionado": nc.uuid_relacionado,
+                    "tipo_relacion": nc.tipo_relacion,
+                    "uso_cfdi": nc.uso_cfdi,
+                    "metodo_pago": nc.metodo_pago,
+                    "forma_pago": nc.forma_pago,
+                    "status_sat": nc.status_sat,
+                    "saldo_aplicado": nc.saldo_aplicado,
+                    "subtotal": nc.subtotal,
+                    "iva": nc.iva,
+                    "retenciones": nc.retenciones,
+                    "monto_total": nc.monto_total,
+                    "moneda": nc.moneda,
+                    "concepto": nc.concepto,
+                    "fecha_emision": (
+                        nc.fecha_emision.isoformat() if nc.fecha_emision else None
+                    ),
+                    "fecha_cancelacion": (
+                        nc.fecha_cancelacion.isoformat()
+                        if nc.fecha_cancelacion
+                        else None
+                    ),
+                    "motivo_cancelacion": nc.motivo_cancelacion,
+                    "detalle_sat": nc.detalle_sat,
+                    "pdf_url": nc.pdf_url,
+                    "xml_url": nc.xml_url,
+                }
+                for nc in getattr(inv, "credit_notes", [])
+                if nc.record_status != models.RecordStatus.ELIMINADO
+            ]
+
             folio_display = inv.folio_interno or (
                 f"CXC-TRP-{inv.viaje_id}"
                 if inv.viaje_id
@@ -421,7 +459,6 @@ def get_receivable_invoices(
                     "producto_sat": f"[{inv.trip.sat_clave_producto or '01010101'}] {inv.trip.descripcion_mercancia or 'Carga General'}",
                 }
 
-            # Prevenir error 500 al serializar los Enums a JSON puro:
             estatus_val = (
                 inv.estatus.value if hasattr(inv.estatus, "value") else str(inv.estatus)
             )
@@ -466,6 +503,7 @@ def get_receivable_invoices(
                     "pdf_url": inv.pdf_url,
                     "xml_url": inv.xml_url,
                     "payments": pagos_list,
+                    "credit_notes": credit_notes_list,
                     "client": (
                         {
                             "id": inv.client.id,
@@ -494,6 +532,7 @@ def get_receivable_invoices(
         raise HTTPException(
             status_code=500, detail=f"Cazador de bugs activado. Error real: {str(e)}"
         )
+
 
 
 @router.delete("/receivables/{invoice_id}")
@@ -1088,7 +1127,7 @@ def reopen_receivable_invoice(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(RequirePermission("finance:reopen_invoice")),
 ):
-    """FIX CRÍTICO TESORERÍA: Revertir cobros antes de reabrir factura"""
+    """FIX CRÍTICO TESORERÍA: Revertir cobros antes de reabrir factura respetando Notas de Crédito"""
     try:
         invoice = (
             db.query(models.ReceivableInvoice)
@@ -1122,11 +1161,8 @@ def reopen_receivable_invoice(
                 )
                 if cuenta:
                     cuenta.saldo -= pago.monto
-                    cuenta.updated_by_id = (
-                        current_user.id
-                    )  # <--- AUDITORÍA: El usuario quitó este dinero
+                    cuenta.updated_by_id = current_user.id
 
-                    # Dejamos huella de auditoría en la cuenta
                     reverso = models.BankMovement(
                         bank_account_id=cuenta.id,
                         tipo="egreso",
@@ -1140,14 +1176,32 @@ def reopen_receivable_invoice(
                     db.add(reverso)
 
             # 3. Borramos el recibo de pago
-            db.delete(pago)  # Aquí usabas delete físico, pero al menos dejas el reverso
+            db.delete(pago)
 
-        # 4. Restauramos el saldo de la factura
-        invoice.saldo_pendiente = invoice.monto_total
-        invoice.estatus = models.InvoiceStatus.PENDIENTE
-        invoice.updated_by_id = (
-            current_user.id
-        )  # <--- AUDITORÍA: El usuario reabrió la factura
+        # 4. Restauramos el saldo de la factura descontando Notas de Crédito activas
+        ncs_aplicadas = (
+            db.query(models.ReceivableCreditNote)
+            .filter(
+                models.ReceivableCreditNote.invoice_id == invoice.id,
+                models.ReceivableCreditNote.saldo_aplicado == True,
+                models.ReceivableCreditNote.record_status != models.RecordStatus.ELIMINADO,
+            )
+            .all()
+        )
+        total_nc = sum(float(nc.monto_total or 0) for nc in ncs_aplicadas)
+        monto_original = float(invoice.monto_total or 0)
+        saldo_restaurado = round(max(0.0, monto_original - total_nc), 2)
+
+        invoice.saldo_pendiente = saldo_restaurado
+        if saldo_restaurado >= (monto_original - 0.01):
+            invoice.estatus = models.InvoiceStatus.PENDIENTE
+        elif saldo_restaurado <= 0.01:
+            invoice.saldo_pendiente = 0.0
+            invoice.estatus = models.InvoiceStatus.PAGADO
+        else:
+            invoice.estatus = models.InvoiceStatus.PAGO_PARCIAL
+
+        invoice.updated_by_id = current_user.id
 
         if invoice.status_sat == "ERROR":
             invoice.status_sat = "PROVISIONAL"
@@ -2012,7 +2066,6 @@ def fix_stuck_balances(db: Session = Depends(get_db)):
     facturas = db.query(models.ReceivableInvoice).all()
     arregladas = 0
     for inv in facturas:
-        # Sumar solo los pagos que NO están cancelados ni en proceso de cancelación
         pagos_validos = (
             db.query(models.ReceivableInvoicePayment)
             .filter(
@@ -2024,8 +2077,19 @@ def fix_stuck_balances(db: Session = Depends(get_db)):
             .all()
         )
 
+        ncs_aplicadas = (
+            db.query(models.ReceivableCreditNote)
+            .filter(
+                models.ReceivableCreditNote.invoice_id == inv.id,
+                models.ReceivableCreditNote.saldo_aplicado == True,
+                models.ReceivableCreditNote.record_status != models.RecordStatus.ELIMINADO,
+            )
+            .all()
+        )
+
         total_pagado = sum(float(p.monto) for p in pagos_validos)
-        saldo_real = float(inv.monto_total or 0) - total_pagado
+        total_nc = sum(float(nc.monto_total or 0) for nc in ncs_aplicadas)
+        saldo_real = max(0.0, float(inv.monto_total or 0) - total_pagado - total_nc)
 
         if round(float(inv.saldo_pendiente or 0), 2) != round(saldo_real, 2):
             inv.saldo_pendiente = saldo_real
@@ -2042,7 +2106,6 @@ def fix_stuck_balances(db: Session = Depends(get_db)):
         "status": "success",
         "message": f"¡Listo! Se reparó el saldo de {arregladas} facturas.",
     }
-
 
 @router.get("/receivables/payments/sync-cancellation-status")
 def sync_rep_cancellation_status(db: Session = Depends(get_db)):
@@ -2292,43 +2355,75 @@ from app.db.database import get_db
 
 @router.get("/receivables/{invoice_id}/verify-sat", response_model=dict)
 def verify_receivable_invoice_sat_status(
-    invoice_id: int, db: Session = Depends(get_db)
+    invoice_id: int,
+    doc_type: Optional[str] = Query(None, description="invoice o credit_note"),
+    db: Session = Depends(get_db),
 ):
     """
-    Consulta en TIEMPO REAL el estatus fiscal de un CFDI directamente
-    en el WebService oficial del SAT de Hacienda y actualiza la BD local.
+    Consulta en TIEMPO REAL el estatus fiscal de un CFDI (o Nota de Crédito)
+    directamente en el WebService oficial del SAT y actualiza la BD local.
     """
-    # 1. Obtener la factura de la base de datos con su cliente amarrado
-    invoice = (
-        db.query(models.ReceivableInvoice)
-        .filter(
-            models.ReceivableInvoice.id == invoice_id,
-            models.ReceivableInvoice.record_status != RecordStatus.ELIMINADO,
-        )
-        .first()
-    )
+    nc_target = None
+    invoice = None
 
-    if not invoice:
-        raise HTTPException(
-            status_code=404, detail="Factura no encontrada en el sistema."
+    if doc_type == "credit_note":
+        nc_target = (
+            db.query(models.ReceivableCreditNote)
+            .filter(
+                models.ReceivableCreditNote.id == invoice_id,
+                models.ReceivableCreditNote.record_status != RecordStatus.ELIMINADO,
+            )
+            .first()
         )
+        if not nc_target:
+            raise HTTPException(
+                status_code=404, detail="Nota de Crédito no encontrada en el sistema."
+            )
+        invoice = nc_target.invoice
+    else:
+        invoice = (
+            db.query(models.ReceivableInvoice)
+            .filter(
+                models.ReceivableInvoice.id == invoice_id,
+                models.ReceivableInvoice.record_status != RecordStatus.ELIMINADO,
+            )
+            .first()
+        )
+        if not invoice:
+            raise HTTPException(
+                status_code=404, detail="Factura no encontrada en el sistema."
+            )
 
-    if not invoice.uuid:
+    target_obj = nc_target or invoice
+    if not target_obj or not target_obj.uuid:
         raise HTTPException(
             status_code=400,
-            detail="Esta factura no cuenta con un UUID (No ha sido timbrada).",
+            detail="Este comprobante no cuenta con un UUID (No ha sido timbrado).",
         )
 
-    # 2. Extraer parámetros fiscales requeridos por el SAT
-    # Emisor: Tu empresa RAPIDOS 3T (Usamos tu RFC por defecto si no viene en el registro)
-    rfc_emisor = getattr(invoice, "emisor_rfc", None) or "RTX110624KP5"
-    # Receptor: El RFC de tu cliente
-    rfc_receptor = invoice.client.rfc if invoice.client else "XAXX010101000"
-    total_factura = f"{float(invoice.monto_total):.2f}"
-    uuid_fiscal = invoice.uuid.strip()
+    env_mode = os.getenv("ENVIRONMENT", "PROD").upper()
+    suffix = "_qa" if env_mode == "QA" else ""
+    rfc_conf = (
+        db.query(models.SystemConfig)
+        .filter(models.SystemConfig.key == f"empresa_rfc{suffix}")
+        .first()
+    )
+    rfc_default = (
+        rfc_conf.value.strip()
+        if rfc_conf and rfc_conf.value
+        else "RTX110624KP5"
+    )
+
+    rfc_emisor = getattr(target_obj, "emisor_rfc", None) or rfc_default
+    rfc_receptor = (
+        target_obj.client.rfc
+        if getattr(target_obj, "client", None)
+        else (invoice.client.rfc if invoice and invoice.client else "XAXX010101000")
+    )
+    total_factura = f"{float(target_obj.monto_total):.2f}"
+    uuid_fiscal = target_obj.uuid.strip()
 
     try:
-        # 3. Construir el sobre SOAP oficial para el WebService del SAT
         url_sat = (
             "https://consultaqr.facturaelectronica.sat.gob.mx/ConsultaCFDIService.svc"
         )
@@ -2336,8 +2431,6 @@ def verify_receivable_invoice_sat_status(
             "Content-Type": "text/xml; charset=utf-8",
             "SOAPAction": "http://tempuri.org/IConsultaCFDIService/Consulta",
         }
-
-        # Expresión regular impresa estricta del SAT
         expresion = (
             f"?re={rfc_emisor}&rr={rfc_receptor}&tt={total_factura}&id={uuid_fiscal}"
         )
@@ -2351,19 +2444,15 @@ def verify_receivable_invoice_sat_status(
            </soapenv:Body>
         </soapenv:Envelope>"""
 
-        # 4. Consumir el WebService de Hacienda con un timeout de 10 segundos
         response = requests.post(
             url_sat, data=soap_envelope, headers=headers, timeout=10
         )
-
         if response.status_code != 200:
             raise ValueError(
                 f"El servidor del SAT respondió con código de error: {response.status_code}"
             )
 
         response_text = response.text
-
-        # 5. Parseo seguro de la respuesta utilizando expresiones regulares (Fuzzy & Lightweight)
         estado_match = re.search(r"<.*:Estado>(.*?)</.*:Estado>", response_text)
         codigo_match = re.search(
             r"<.*:CodigoEstatus>(.*?)</.*:CodigoEstatus>", response_text
@@ -2371,7 +2460,6 @@ def verify_receivable_invoice_sat_status(
         cancelable_match = re.search(
             r"<.*:EsCancelable>(.*?)</.*:EsCancelable>", response_text
         )
-        #   LÍNEA AÑADIDA: Extraer el estatus exacto de cancelación ("Cancelado sin aceptación")
         estatus_canc_match = re.search(
             r"<.*:EstatusCancelacion>(.*?)</.*:EstatusCancelacion>", response_text
         )
@@ -2382,52 +2470,43 @@ def verify_receivable_invoice_sat_status(
         estatus_cancelacion_sat = (
             estatus_canc_match.group(1) if estatus_canc_match else ""
         )
-
-        #   LÍNEA AÑADIDA: Asignamos el mensaje real que nos entregó el SAT
         mensaje_real_sat = (
             estatus_cancelacion_sat if estatus_cancelacion_sat else estado_sat
         )
 
-        # 6. Sincronizar y mapear el resultado con tu Base de Datos local
         if "VIGENTE" in estado_sat:
-            invoice.status_sat = "TIMBRADO"
-
-            #   LÍNEA AÑADIDA: Manejo del desfase de Hacienda
-            if getattr(invoice, "intentos_cancelacion", 0) > 0:
-                invoice.detalle_sat = "El SAT aún reporta la factura como VIGENTE en su WebService (Posible desfase de Hacienda)."
+            target_obj.status_sat = "TIMBRADO"
+            if getattr(target_obj, "intentos_cancelacion", 0) > 0:
+                target_obj.detalle_sat = "El SAT aún reporta el comprobante como VIGENTE en su WebService."
             else:
-                invoice.detalle_sat = "Vigente"
+                target_obj.detalle_sat = "Vigente"
 
         elif "CANCELADO" in estado_sat:
-            invoice.status_sat = "CANCELADO"
+            target_obj.status_sat = "CANCELADO"
+            target_obj.detalle_sat = mensaje_real_sat
+            if hasattr(target_obj, "fecha_cancelacion") and not target_obj.fecha_cancelacion:
+                target_obj.fecha_cancelacion = datetime.now()
 
-            # CORRECCIÓN CRÍTICA AQUÍ: USAR EL ENUM STRICTO
-            invoice.estatus = InvoiceStatus.CANCELADO
+            if nc_target is not None:
+                from app.integrations.sat.credit_note_service import CreditNoteService
 
-            #   LÍNEA AÑADIDA: Guardamos "Cancelado sin aceptación" en la Base de Datos
-            invoice.detalle_sat = mensaje_real_sat
+                CreditNoteService(db).revertir_descuento_saldo(nc_target)
+            else:
+                target_obj.estatus = InvoiceStatus.CANCELADO
 
-            from datetime import datetime
-
-            if hasattr(invoice, "fecha_cancelacion") and not invoice.fecha_cancelacion:
-                invoice.fecha_cancelacion = datetime.now()
-
-        # Guardar los cambios de manera atómica
         db.commit()
-        db.refresh(invoice)
+        db.refresh(target_obj)
 
         return {
             "status": "success",
-            "invoice_id": invoice.id,
+            "invoice_id": target_obj.id,
             "uuid": uuid_fiscal,
-            "folio": invoice.folio_interno,
+            "folio": target_obj.folio_interno,
             "estatus_sat_real": estado_sat,
             "codigo_sat": codigo_estatus,
             "es_cancelable": es_cancelable,
-            "base_datos_actualizada": invoice.status_sat,
-            "detalle_sat": getattr(
-                invoice, "detalle_sat", ""
-            ),  # Añadimos esto a la respuesta por si el frontend lo requiere
+            "base_datos_actualizada": target_obj.status_sat,
+            "detalle_sat": getattr(target_obj, "detalle_sat", ""),
             "message": f"Sincronización exitosa. Estatus real en SAT: {estado_sat}.",
         }
 
@@ -2442,6 +2521,7 @@ def verify_receivable_invoice_sat_status(
             status_code=500,
             detail=f"Fallo la conexión o el parseo del WebService del SAT: {str(e)}",
         )
+
 
 
 import urllib.parse
