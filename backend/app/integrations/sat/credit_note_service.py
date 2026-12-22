@@ -360,8 +360,15 @@ class CreditNoteService:
         if not factura:
             return
 
+        saldo_actual = round(float(factura.saldo_pendiente or 0), 2)
+        # Si la factura ya estaba pagada ($0.00), la NC es solo fiscal y no altera el saldo CxC
+        if saldo_actual <= 0.01:
+            nc.saldo_aplicado = False
+            self.db.add(nc)
+            return
+
         nuevo_saldo = round(
-            max(0.0, float(factura.saldo_pendiente or 0) - float(nc.monto_total or 0)),
+            max(0.0, saldo_actual - float(nc.monto_total or 0)),
             2,
         )
         if nuevo_saldo <= 0.01:
@@ -384,6 +391,8 @@ class CreditNoteService:
     ):
         if not nc.saldo_aplicado:
             return
+        from app.models.models import ReceivableInvoicePayment
+
         factura = (
             self.db.query(ReceivableInvoice)
             .filter(ReceivableInvoice.id == nc.invoice_id)
@@ -393,9 +402,23 @@ class CreditNoteService:
         )
         if factura:
             monto_origen = round(float(factura.monto_total or 0), 2)
+            pagos_validos = (
+                self.db.query(ReceivableInvoicePayment)
+                .filter(
+                    ReceivableInvoicePayment.invoice_id == factura.id,
+                    ReceivableInvoicePayment.record_status != RecordStatus.ELIMINADO,
+                    ReceivableInvoicePayment.estatus.notin_(
+                        ["CANCELADO", "PROCESO_CANCELACION"]
+                    ),
+                )
+                .all()
+            )
+            total_pagado = sum(float(p.monto or 0) for p in pagos_validos)
+            tope_deuda = round(max(0.0, monto_origen - total_pagado), 2)
+
             restaurado = round(
                 min(
-                    monto_origen,
+                    tope_deuda,
                     float(factura.saldo_pendiente or 0) + float(nc.monto_total or 0),
                 ),
                 2,
@@ -416,6 +439,8 @@ class CreditNoteService:
         if user_id:
             nc.updated_by_id = user_id
         self.db.add(nc)
+
+
 
     def crear_y_timbrar_nota_credito(
         self, payload: dict, user_id: Optional[int] = None
@@ -485,10 +510,22 @@ class CreditNoteService:
                 ),
             )
 
-        saldo_disp = round(float(factura_origen.saldo_pendiente or 0), 2)
-        if saldo_disp <= 0:
+        ncs_previas = (
+            self.db.query(ReceivableCreditNote)
+            .filter(
+                ReceivableCreditNote.invoice_id == factura_origen.id,
+                ReceivableCreditNote.record_status != RecordStatus.ELIMINADO,
+                ReceivableCreditNote.uuid.isnot(None),
+                ReceivableCreditNote.status_sat.notin_(["CANCELADO", "ERROR_SAT"]),
+            )
+            .all()
+        )
+        suma_ncs = sum(float(n.monto_total or 0) for n in ncs_previas)
+        saldo_disp = round(float(factura_origen.monto_total or 0) - suma_ncs, 2)
+        if saldo_disp <= 0.01:
             raise HTTPException(
-                status_code=400, detail="La factura ya tiene saldo $0.00."
+                status_code=400,
+                detail="Esta factura ya cuenta con Notas de Crédito por el 100% de su monto total.",
             )
 
         cliente = (

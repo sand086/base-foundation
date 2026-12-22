@@ -886,12 +886,25 @@ export default function Receivables() {
           const isStamped = !!row.uuid;
           const isInProcess = row.estatus === "PROCESO_CANCELACION";
           const statusSatUpper = String(row.status_sat || "").toUpperCase();
+          const totalNcsActivas = Array.isArray((row as any).credit_notes)
+            ? (row as any).credit_notes.reduce((acc: number, nc: any) => {
+                const st = String(nc?.status_sat || "").toUpperCase();
+                return nc?.uuid && st !== "CANCELADO" && st !== "ERROR_SAT"
+                  ? acc + (Number(nc.monto_total) || 0)
+                  : acc;
+              }, 0)
+            : 0;
+          const disponibleParaNc =
+            Math.round(
+              ((Number(row.monto_total) || 0) - totalNcsActivas) * 100,
+            ) / 100;
+
           const canEmitCreditNote =
             isStamped &&
             !isProvisional &&
             !isInProcess &&
             !row.is_nominal &&
-            (row.saldo_pendiente || 0) > 0 &&
+            disponibleParaNc > 0.01 &&
             ![
               "CANCELADO",
               "PROCESO_CANCELACION",

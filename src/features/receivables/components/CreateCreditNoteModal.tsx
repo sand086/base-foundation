@@ -56,10 +56,23 @@ export function CreateCreditNoteModal({
 
   const inv = invoice as any;
 
-  const saldoDisponible = useMemo(
+  const saldoPendienteActual = useMemo(
     () => Math.round(Number(inv?.saldo_pendiente || 0) * 100) / 100,
     [inv],
   );
+
+  const saldoDisponible = useMemo(() => {
+    const montoTotal = Number(inv?.monto_total || 0);
+    const ncsActivas = Array.isArray(inv?.credit_notes)
+      ? inv.credit_notes.reduce((acc: number, nc: any) => {
+          const st = String(nc?.status_sat || "").toUpperCase();
+          return nc?.uuid && st !== "CANCELADO" && st !== "ERROR_SAT"
+            ? acc + (Number(nc.monto_total) || 0)
+            : acc;
+        }, 0)
+      : 0;
+    return Math.max(0, Math.round((montoTotal - ncsActivas) * 100) / 100);
+  }, [inv]);
 
   const moneda = useMemo(
     () =>
@@ -88,9 +101,13 @@ export function CreateCreditNoteModal({
       setAplicarIva(hasIva);
       setAplicarRetencion(hasRet);
       setCaptureMode("total");
-      setInputAmount(saldoDisponible > 0 ? saldoDisponible.toFixed(2) : "");
+      const sugerido =
+        saldoPendienteActual > 0
+          ? Math.min(saldoPendienteActual, saldoDisponible)
+          : saldoDisponible;
+      setInputAmount(sugerido > 0 ? sugerido.toFixed(2) : "");
       setTipoRelacion("01");
-      setFormaPago("15");
+      setFormaPago(saldoPendienteActual > 0 ? "15" : "17");
       setConcepto(
         `BONIFICACIÓN / DESCUENTO APLICADO A FACTURA ${inv.folio_interno || inv.folio || ""}`.trim(),
       );
