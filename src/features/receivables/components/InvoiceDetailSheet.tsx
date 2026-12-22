@@ -530,8 +530,17 @@ export function InvoiceDetailSheet({
 
   const isPaid = saldoPendiente <= 0;
 
+  const totalNcsActivas = creditNotes.reduce((acc: number, nc: any) => {
+    const st = safeStr(nc?.status_sat).toUpperCase();
+    return nc?.uuid && st !== "CANCELADO" && st !== "ERROR_SAT"
+      ? acc + toNumber(nc.monto_total)
+      : acc;
+  }, 0);
+  const disponibleParaNc =
+    Math.round((montoTotal - totalNcsActivas) * 100) / 100;
+
   const isEligibleForCreditNote =
-    !isPaid &&
+    disponibleParaNc > 0.01 &&
     !isCanceled &&
     !inProcess &&
     !isQueued &&
